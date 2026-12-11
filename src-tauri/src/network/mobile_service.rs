@@ -15,7 +15,7 @@ fn clear_jni_exception(env: &mut jni::JNIEnv<'_>) -> bool {
 }
 
 #[cfg(target_os = "android")]
-fn with_android_activity<R, F>(op_name: &str, f: F) -> Option<R>
+fn with_android_context<R, F>(op_name: &str, f: F) -> Option<R>
 where
     F: FnOnce(&mut jni::JNIEnv<'_>, &jni::objects::JObject<'_>) -> Option<R>,
 {
@@ -27,9 +27,9 @@ where
         }
     };
     let vm_ptr = ctx.vm();
-    let act_ptr = ctx.context();
+    let context_ptr = ctx.context();
 
-    if vm_ptr.is_null() || act_ptr.is_null() {
+    if vm_ptr.is_null() || context_ptr.is_null() {
         eprintln!("[VoxP2P] ndk_context VM or Context is null, cannot run {op_name}");
         return None;
     }
@@ -51,12 +51,63 @@ where
             }
         };
 
-        // `ndk_context` owns this jobject (typically a GlobalRef); ManuallyDrop prevents
-        // `JObject::drop` from calling DeleteLocalRef on a non-owned reference.
-        let activity =
-            std::mem::ManuallyDrop::new(jni::objects::JObject::from_raw(act_ptr.cast()));
-        f(&mut env, &activity)
+        // The global reference belongs to ndk_context.
+        let context = jni::objects::JObject::from_raw(context_ptr.cast());
+        f(&mut env, &context)
     }
+}
+
+#[cfg(target_os = "android")]
+fn load_app_class<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    context: &jni::objects::JObject<'_>,
+    name: &str,
+) -> jni::errors::Result<jni::objects::JClass<'local>> {
+    use jni::objects::{JClass, JValue};
+
+    // A Rust-attached thread needs the app's class loader to resolve Kotlin classes.
+    let loader = env
+        .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = env.new_string(name)?;
+    let class = env
+        .call_method(
+            &loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    Ok(JClass::from(class))
+}
+
+#[cfg(target_os = "android")]
+fn with_android_activity<R, F>(op_name: &str, f: F) -> Option<R>
+where
+    F: FnOnce(&mut jni::JNIEnv<'_>, &jni::objects::JObject<'_>) -> Option<R>,
+{
+    with_android_context(op_name, |env, context| {
+        let activity = (|| {
+            let class = load_app_class(env, context, "com.voxp2p.app.MainActivity")?;
+            env.call_static_method(
+                class,
+                "getActiveActivity",
+                "()Lcom/voxp2p/app/MainActivity;",
+                &[],
+            )?.l()
+        })();
+        if clear_jni_exception(env) {
+            eprintln!("[VoxP2P] JNI exception looking up MainActivity for {op_name}");
+        }
+        match activity {
+            Ok(activity) if !activity.is_null() => f(env, &activity),
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("[VoxP2P] Failed to get MainActivity for {op_name}: {error}");
+                None
+            }
+        }
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -148,6 +199,38 @@ pub fn set_foreground_call_service(active: bool, title: &str, text: &str) {
 #[cfg(not(target_os = "android"))]
 pub fn set_foreground_call_service(_active: bool, _title: &str, _text: &str) {
     // No-op on desktop platforms
+}
+
+/// Loads the AndroidKeyStore-wrapped key using the application context.
+#[cfg(target_os = "android")]
+pub fn load_android_db_key() -> Result<[u8; 32], String> {
+    use jni::objects::{JByteArray, JValue};
+
+    with_android_context("loadDatabaseKey", |env, context| {
+        let result = (|| -> jni::errors::Result<Vec<u8>> {
+            let class = load_app_class(env, context, "com.voxp2p.app.SecureKeyStore")?;
+            let key = env
+                .call_static_method(
+                    class,
+                    "loadDatabaseKey",
+                    "(Landroid/content/Context;)[B",
+                    &[JValue::Object(context)],
+                )?
+                .l()?;
+            env.convert_byte_array(JByteArray::from(key))
+        })();
+        if result.is_err() {
+            clear_jni_exception(env);
+        }
+        Some(
+            result
+                .map_err(|error| format!("Failed to read the Android Keystore database key: {error}"))
+                .and_then(|bytes| {
+                    bytes.try_into().map_err(|_| "Android database key has invalid length".to_string())
+                }),
+        )
+    })
+    .unwrap_or_else(|| Err("Android application context is unavailable for database key access".to_string()))
 }
 
 #[cfg(target_os = "android")]

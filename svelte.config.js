@@ -12,6 +12,21 @@ const config = {
     adapter: adapter({
       fallback: "index.html",
     }),
+    csp: {
+      mode: "hash",
+      directives: {
+        "default-src": ["self"],
+        "script-src": ["self"],
+        "style-src": ["self", "unsafe-inline"],
+        "img-src": ["self", "data:", "blob:", "asset:", "http://asset.localhost"],
+        "connect-src": ["self", "ipc:", "http://ipc.localhost", "ws://localhost:1420", "ws://127.0.0.1:1420"],
+        "font-src": ["self", "data:"],
+        "object-src": ["none"],
+        "base-uri": ["self"],
+        "form-action": ["none"],
+        "frame-ancestors": ["none"],
+      },
+    },
   },
 };
 

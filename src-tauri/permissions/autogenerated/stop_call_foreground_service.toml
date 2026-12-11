@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-call-foreground-service"
+description = "Enables the stop_call_foreground_service command without any pre-configured scope."
+commands.allow = ["stop_call_foreground_service"]
+
+[[permission]]
+identifier = "deny-stop-call-foreground-service"
+description = "Denies the stop_call_foreground_service command without any pre-configured scope."
+commands.deny = ["stop_call_foreground_service"]

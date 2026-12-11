@@ -222,6 +222,13 @@ export interface TranslationSchema {
     borderRadius: string;
     // Sync & QR
     syncTitle: string;
+    confirmQrImport: string;
+    confirmHistoryImport: string;
+    dmPrivacyTitle: string;
+    dmContactsOnly: string;
+    dmContactsOnlyDesc: string;
+    acceptDmRequest: string;
+    dmRequestsNotice: string;
     syncDesc: string;
     qrHostTitle: string;
     qrHostDesc: string;

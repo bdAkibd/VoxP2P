@@ -9,7 +9,33 @@ pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Applies the raw key with `PRAGMA key = "x'<hex>'"` and verifies it with a real read.
+/// SQLCipher only checks the key when pages are read, so the probe query is mandatory.
+fn apply_sqlcipher_key(conn: &Connection, key: &[u8; 32]) -> Result<()> {
+    let hex = data_encoding::HEXLOWER.encode(key);
+    conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))?;
+    Ok(())
+}
+
 impl Database {
+    /// Detects the standard header left by development builds that used plain SQLite.
+    pub fn has_plaintext_header(path: &Path) -> std::io::Result<bool> {
+        use std::{fs::File, io::{ErrorKind, Read}};
+
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut header = [0; 16];
+        match file.read_exact(&mut header) {
+            Ok(()) => Ok(&header == b"SQLite format 3\0"),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn new_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let db = Self {
@@ -19,37 +45,21 @@ impl Database {
         Ok(db)
     }
 
-    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::new_with_key(path, None)
-    }
-
-    pub fn new_with_key<P: AsRef<Path>>(path: P, key: Option<&str>) -> Result<Self> {
+    /// Opens (or creates) an SQLCipher-encrypted database file using a raw 256-bit key.
+    /// Fails if the key does not match the file, so a wrong key never yields a half-working app.
+    pub fn open_encrypted<P: AsRef<Path>>(path: P, key: &[u8; 32]) -> Result<Self> {
         let conn = Connection::open(path)?;
-        if let Some(k) = key {
-            // Apply PRAGMA key for SQLCipher full-database page encryption (AES-256-CBC)
-            let _ = conn.pragma_update(None, "key", k);
-        }
+        apply_sqlcipher_key(&conn, key)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.create_tables()?;
         Ok(db)
-    }
-
-    /// Retrieves or initializes a persistent local database encryption key for SQLCipher.
-    pub fn get_or_create_db_key(app_data_dir: &Path) -> String {
-        let key_file = app_data_dir.join(".db_key");
-        if key_file.exists() {
-            if let Ok(key_str) = std::fs::read_to_string(&key_file) {
-                let trimmed = key_str.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-        }
-        let random_token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes());
-        let _ = std::fs::write(&key_file, &random_token);
-        random_token
     }
 
     pub fn create_tables(&self) -> Result<()> {
@@ -99,6 +109,22 @@ impl Database {
             [],
         )?;
 
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, timestamp);
+             CREATE INDEX IF NOT EXISTS idx_messages_undelivered ON messages(delivered, chat_id);
+             CREATE TABLE IF NOT EXISTS dm_contact_state (
+                 node_id TEXT PRIMARY KEY,
+                 state INTEGER NOT NULL CHECK(state IN (-1, 0, 1))
+             );",
+        )?;
+
+        // Schema version 1 = the tables above plus the indexes. Future changes add numbered steps here.
+        const SCHEMA_VERSION: i64 = 1;
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if current < SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
+
         Ok(())
     }
 
@@ -107,7 +133,7 @@ impl Database {
     pub fn get_local_profile(&self) -> Result<Option<LocalProfile>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT node_id, secret_key_bytes, nickname, avatar_hash FROM local_profile LIMIT 1",
+            "SELECT node_id, secret_key_bytes, nickname, avatar_hash FROM local_profile ORDER BY rowid DESC LIMIT 1",
         )?;
         let profile = stmt
             .query_row([], |row| {
@@ -135,6 +161,60 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    /// Replaces the single local identity row atomically, so no stale identity survives an import.
+    pub fn replace_local_profile(&self, profile: &LocalProfile) -> Result<()> {
+        self.import_sync_data(Some(profile), &[], &[], &[])?;
+        Ok(())
+    }
+
+    /// Commits the identity and history together. Local records win on conflicts.
+    pub fn import_sync_data(
+        &self,
+        profile: Option<&LocalProfile>,
+        contacts: &[Contact],
+        messages: &[Message],
+        approved_contacts: &[String],
+    ) -> Result<(usize, usize)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(profile) = profile {
+            tx.execute("DELETE FROM local_profile", [])?;
+            tx.execute(
+                "INSERT INTO local_profile (node_id, secret_key_bytes, nickname, avatar_hash)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![profile.node_id, profile.secret_key_bytes, profile.nickname, profile.avatar_hash],
+            )?;
+        }
+        let mut contacts_imported = 0;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO contacts (node_id, nickname, avatar_path, custom_volume, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(node_id) DO NOTHING",
+            )?;
+            for contact in contacts {
+                contacts_imported += insert.execute(params![
+                    contact.node_id, contact.nickname, contact.avatar_path, contact.custom_volume, contact.last_seen
+                ])?;
+            }
+        }
+        let mut messages_imported = 0;
+        for message in messages {
+            messages_imported += usize::from(Self::insert_missing_message(&tx, message)?);
+        }
+        {
+            let mut approve = tx.prepare(
+                "INSERT INTO dm_contact_state (node_id, state)
+                 SELECT node_id, 1 FROM contacts WHERE node_id = ?1
+                 ON CONFLICT(node_id) DO NOTHING",
+            )?;
+            for node_id in approved_contacts {
+                approve.execute([node_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok((contacts_imported, messages_imported))
     }
 
     pub fn update_profile(&self, nickname: &str, avatar_hash: Option<&str>) -> Result<()> {
@@ -261,8 +341,70 @@ impl Database {
     }
 
     pub fn delete_contact(&self, node_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM contacts WHERE node_id = ?1", params![node_id])?;
+        tx.execute("DELETE FROM dm_contact_state WHERE node_id = ?1 AND state = 1", params![node_id])?;
+        tx.commit()
+    }
+
+    pub fn accept_dm_contact(&self, node_id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let nickname = format!("Peer_{}", node_id.chars().take(4).collect::<String>());
+        tx.execute(
+            "INSERT INTO contacts (node_id, nickname, last_seen) VALUES (?1, ?2, 0)
+             ON CONFLICT(node_id) DO NOTHING",
+            params![node_id, nickname],
+        )?;
+        let changed = tx.execute(
+            "INSERT INTO dm_contact_state (node_id, state) VALUES (?1, 1)
+             ON CONFLICT(node_id) DO UPDATE SET state = 1 WHERE dm_contact_state.state != 1",
+            params![node_id],
+        )?;
+        tx.commit()?;
+        Ok(changed != 0)
+    }
+
+    pub fn dm_contact_accepted(&self, node_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM contacts WHERE node_id = ?1", params![node_id])?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dm_contact_state WHERE node_id = ?1 AND state = 1)",
+            params![node_id],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn record_dm_contact_request(&self, node_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT INTO dm_contact_state (node_id, state)
+             SELECT ?1, 0 WHERE
+               NOT EXISTS(SELECT 1 FROM app_settings WHERE key = 'dm_contacts_only' AND value = 'true')
+               AND (SELECT count(*) FROM dm_contact_state WHERE state = 0) < 128
+             ON CONFLICT(node_id) DO NOTHING",
+            params![node_id],
+        )?;
+        Ok(inserted != 0)
+    }
+
+    pub fn get_dm_contact_requests(&self) -> Result<Vec<String>> {
+        self.get_dm_contact_ids_by_state(0)
+    }
+
+    pub fn get_approved_dm_contacts(&self) -> Result<Vec<String>> {
+        self.get_dm_contact_ids_by_state(1)
+    }
+
+    fn get_dm_contact_ids_by_state(&self, state: i32) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut query = conn.prepare("SELECT node_id FROM dm_contact_state WHERE state = ?1 ORDER BY rowid")?;
+        query.query_map([state], |row| row.get(0))?.collect()
+    }
+
+    pub fn dismiss_dm_contact_request(&self, node_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE dm_contact_state SET state = -1 WHERE node_id = ?1 AND state = 0", params![node_id])?;
         Ok(())
     }
 
@@ -311,9 +453,13 @@ impl Database {
     /// Returns `true` if a new row was inserted, `false` if it already existed.
     pub fn insert_message_if_absent(&self, message: &Message) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        Self::insert_missing_message(&conn, message)
+    }
+
+    fn insert_missing_message(conn: &Connection, message: &Message) -> Result<bool> {
         let rows = conn.execute(
-            "INSERT OR IGNORE INTO messages (id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO messages (id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO NOTHING",
             params![
                 message.id,
                 message.chat_id,
@@ -564,6 +710,83 @@ mod tests {
     }
 
     #[test]
+    fn test_encrypted_db_requires_matching_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "voxp2p_db_enc_test_{}",
+            iroh::SecretKey::generate().public()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("enc.db");
+        let key = [7u8; 32];
+        let wrong = [8u8; 32];
+
+        {
+            let db = Database::open_encrypted(&path, &key).unwrap();
+            db.set_setting("probe", "secret-value").unwrap();
+        }
+        assert!(!Database::has_plaintext_header(&path).unwrap());
+
+        let legacy_path = dir.join("legacy.db");
+        let legacy = rusqlite::Connection::open(&legacy_path).unwrap();
+        legacy.execute_batch("CREATE TABLE probe (value TEXT);").unwrap();
+        drop(legacy);
+        assert!(Database::has_plaintext_header(&legacy_path).unwrap());
+        let original = std::fs::read(&legacy_path).unwrap();
+        assert!(Database::open_encrypted(&legacy_path, &key).is_err());
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
+
+        // Plain SQLite must not be able to read an encrypted file
+        let plain = rusqlite::Connection::open(&path).unwrap();
+        assert!(plain
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+            .is_err());
+        drop(plain);
+
+        // Wrong key is rejected at open time, not later
+        assert!(Database::open_encrypted(&path, &wrong).is_err());
+
+        // Correct key reads the stored data back
+        let reopened = Database::open_encrypted(&path, &key).unwrap();
+        assert_eq!(
+            reopened.get_setting("probe").unwrap(),
+            Some("secret-value".to_string())
+        );
+
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_replace_local_profile_leaves_single_identity() {
+        let db = Database::new_in_memory().expect("db init failed");
+        let old = LocalProfile {
+            node_id: "old_node".to_string(),
+            secret_key_bytes: vec![1u8; 32],
+            nickname: "Old".to_string(),
+            avatar_hash: None,
+        };
+        db.save_local_profile(&old).unwrap();
+
+        let new = LocalProfile {
+            node_id: "new_node".to_string(),
+            secret_key_bytes: vec![2u8; 32],
+            nickname: "New".to_string(),
+            avatar_hash: None,
+        };
+        db.replace_local_profile(&new).unwrap();
+
+        let loaded = db.get_local_profile().unwrap().unwrap();
+        assert_eq!(loaded.node_id, "new_node");
+        let count: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM local_profile", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
     fn test_contacts_crud() {
         let db = Database::new_in_memory().expect("db init failed");
         let contact = Contact {
@@ -742,5 +965,63 @@ mod tests {
         let stored = db.get_message("dup_msg_1").unwrap().unwrap();
         assert_eq!(stored.content, "Edited locally");
         assert_eq!(stored.is_edited, 1);
+    }
+
+    #[test]
+    fn sync_import_rolls_back_every_row_on_error_and_preserves_local_edits() {
+        let db = Database::new_in_memory().unwrap();
+        let previous = LocalProfile {
+            node_id: "current".into(), secret_key_bytes: vec![1; 32],
+            nickname: "Current".into(), avatar_hash: None,
+        };
+        let incoming = LocalProfile {
+            node_id: "imported".into(), secret_key_bytes: vec![2; 32],
+            nickname: "Imported".into(), avatar_hash: None,
+        };
+        db.save_local_profile(&previous).unwrap();
+        let contact = Contact {
+            node_id: "contact".into(), nickname: "Contact".into(),
+            avatar_path: None, custom_volume: 1.0, last_seen: 0,
+        };
+        let local = Message {
+            id: "local".into(), chat_id: contact.node_id.clone(), sender_id: contact.node_id.clone(),
+            content: "Local edit".into(), attachment_hash: None, attachment_name: None,
+            timestamp: 0, delivered: 1, is_edited: 1,
+        };
+        db.insert_message(&local).unwrap();
+
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_import BEFORE INSERT ON messages
+             WHEN new.id = 'fail' BEGIN SELECT RAISE(ABORT, 'test import failure'); END;",
+        ).unwrap();
+        let broken = Message { id: "fail".into(), ..local.clone() };
+        assert!(db.import_sync_data(Some(&incoming), std::slice::from_ref(&contact), &[broken], &[]).is_err());
+        assert_eq!(db.get_local_profile().unwrap().unwrap().node_id, previous.node_id);
+        assert!(db.get_contacts().unwrap().is_empty());
+
+        let stale_copy = Message { content: "Original".into(), is_edited: 0, ..local.clone() };
+        assert_eq!(
+            db.import_sync_data(Some(&incoming), &[contact], &[stale_copy], &[]).unwrap(),
+            (1, 0),
+        );
+        assert_eq!(db.get_local_profile().unwrap().unwrap().node_id, incoming.node_id);
+        assert_eq!(db.get_message(&local.id).unwrap().unwrap().content, "Local edit");
+    }
+
+    #[test]
+    fn dm_requests_respect_contacts_only_and_dismissal() {
+        let db = Database::new_in_memory().unwrap();
+        db.set_setting("dm_contacts_only", "true").unwrap();
+        assert!(!db.record_dm_contact_request("peer").unwrap());
+        db.set_setting("dm_contacts_only", "false").unwrap();
+        assert!(db.record_dm_contact_request("peer").unwrap());
+        assert!(!db.record_dm_contact_request("peer").unwrap());
+        db.dismiss_dm_contact_request("peer").unwrap();
+        assert!(!db.record_dm_contact_request("peer").unwrap());
+        assert!(db.get_dm_contact_requests().unwrap().is_empty());
+        db.accept_dm_contact("peer").unwrap();
+        assert!(db.dm_contact_accepted("peer").unwrap());
+        db.delete_contact("peer").unwrap();
+        assert!(!db.dm_contact_accepted("peer").unwrap());
     }
 }

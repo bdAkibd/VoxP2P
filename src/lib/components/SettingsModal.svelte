@@ -21,11 +21,13 @@
   let {
     currentTheme = $bindable(),
     initialTab = "account",
+    dmRequests = [],
     onClose,
     onSyncCompleted,
   }: {
     currentTheme: ThemeConfig;
     initialTab?: "account" | "audio" | "network" | "theme" | "sync" | "language" | "guide";
+    dmRequests?: string[];
     onClose: () => void;
     onSyncCompleted?: () => void;
   } = $props();
@@ -222,10 +224,41 @@
   let syncLoading = $state<boolean>(false);
   let syncError = $state<string | null>(null);
   let copyFeedback = $state<boolean>(false);
+  let dmContactsOnly = $state(false);
+  let dmSettingsBusy = $state(false);
+  let dmSettingsError = $state<string | null>(null);
+
+  async function toggleDmContactsOnly() {
+    dmSettingsBusy = true;
+    dmSettingsError = null;
+    try {
+      const next = !dmContactsOnly;
+      await api.setAppSetting("dm_contacts_only", String(next));
+      dmContactsOnly = next;
+    } catch (error) {
+      dmSettingsError = String(error);
+    } finally {
+      dmSettingsBusy = false;
+    }
+  }
+
+  async function resolveDmRequest(nodeId: string, accepted: boolean) {
+    dmSettingsBusy = true;
+    dmSettingsError = null;
+    try {
+      if (accepted) await api.addContact(nodeId);
+      else await api.dismissDmContactRequest(nodeId);
+    } catch (error) {
+      dmSettingsError = String(error);
+    } finally {
+      dmSettingsBusy = false;
+    }
+  }
 
   async function loadPersistedSettings() {
     try {
       const settings = await api.getAppSettings();
+      dmContactsOnly = settings["dm_contacts_only"] === "true";
       if (settings["bypass_vpn"] !== undefined) {
         vpnBypassEnabled = settings["bypass_vpn"] === "true";
       }
@@ -371,7 +404,15 @@
     }
   }
 
-  function handleStopQrHost() {
+  async function handleStopQrHost() {
+    const ticket = qrHostPayload?.ticket;
+    try {
+      if (ticket) await api.stopDeviceSyncHost(ticket);
+    } catch (error) {
+      qrHostError = String(error);
+      return;
+    }
+    if (qrHostPayload?.ticket !== ticket) return;
     if (countdownTimer) {
       clearInterval(countdownTimer);
       countdownTimer = null;
@@ -394,13 +435,14 @@
   // QR Sync Client / Import Methods
   async function handleImportQr(ticketStr?: string) {
     const target = (ticketStr || qrImportInput).trim();
-    if (!target) return;
+    if (!target || qrImportLoading) return;
     stopCamera();
+    if (!window.confirm(t("settings.confirmQrImport"))) return;
     qrImportLoading = true;
     qrImportError = null;
     qrImportResult = null;
     try {
-      const res = await api.importFromSyncQr(target);
+      const res = await api.importFromSyncQr(target, true);
       qrImportResult = res;
       onSyncCompleted?.();
     } catch (err: any) {
@@ -650,11 +692,12 @@
   }
 
   async function handleImportSyncTicket() {
-    if (!importTicketInput.trim()) return;
+    if (!importTicketInput.trim() || syncLoading) return;
+    if (!window.confirm(t("settings.confirmHistoryImport"))) return;
     syncLoading = true;
     syncError = null;
     try {
-      syncResult = await api.importSyncTicket(importTicketInput.trim());
+      syncResult = await api.importSyncTicket(importTicketInput.trim(), true);
       onSyncCompleted?.();
     } catch (err: any) {
       syncError = err?.toString() || "Failed to import sync ticket";
@@ -1063,6 +1106,30 @@
         </div>
 
       {:else if activeTab === "network"}
+        <div class="settings-group">
+          <h4>{t("settings.dmPrivacyTitle")}</h4>
+          <div class="toggle-setting-row">
+            <div>
+              <div class="toggle-title">{t("settings.dmContactsOnly")}</div>
+              <div class="toggle-desc">{t("settings.dmContactsOnlyDesc")}</div>
+            </div>
+            <button class="switch-btn" class:checked={dmContactsOnly} role="switch"
+              aria-checked={dmContactsOnly} aria-label={t("settings.dmContactsOnly")}
+              onclick={toggleDmContactsOnly} disabled={dmSettingsBusy}>
+              <span class="switch-handle"></span>
+            </button>
+          </div>
+          {#each dmRequests as nodeId (nodeId)}
+            <div class="toggle-setting-row dm-request-row">
+              <code title={nodeId}>{nodeId}</code>
+              <div>
+                <button class="btn-primary" onclick={() => resolveDmRequest(nodeId, true)} disabled={dmSettingsBusy}>{t("settings.acceptDmRequest")}</button>
+                <button class="btn-secondary" onclick={() => resolveDmRequest(nodeId, false)} disabled={dmSettingsBusy}>{t("common.dismiss")}</button>
+              </div>
+            </div>
+          {/each}
+          {#if dmSettingsError}<p role="alert">{dmSettingsError}</p>{/if}
+        </div>
         <div class="settings-group">
           <h4>{t("settings.networkTitle")}</h4>
 
@@ -1962,6 +2029,17 @@
     font-size: 0.82rem;
     color: var(--text-muted);
     line-height: 1.4;
+  }
+
+  .dm-request-row code {
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .dm-request-row > div {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
   }
 
   .btn-primary {

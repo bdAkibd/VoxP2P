@@ -32,7 +32,7 @@
     onJoinRoom: (roomId: string) => void;
     onLeaveRoom: () => void;
     onAddContact: (nodeId: string) => void;
-    onDirectCall?: (nodeId: string) => void;
+    onDirectCall: (nodeId: string) => void;
   } = $props();
 
   let nodeStatusInfo = $derived.by(() => {
@@ -127,13 +127,7 @@
       {
         label: t("sidebar.startCall"),
         icon: "📞",
-        action: () => {
-          if (onDirectCall) {
-            onDirectCall(contact.node_id);
-          } else {
-            onJoinRoom(`room_${contact.node_id.slice(0, 8)}`);
-          }
-        },
+        action: () => onDirectCall(contact.node_id),
       },
       {
         label: t("sidebar.copyUserId"),
@@ -274,7 +268,7 @@
         <div class="room-info">
           <span class="room-icon">🔊</span>
           <div class="room-details">
-            <span class="room-name">{roomState.room_id.startsWith("call_") ? t("sidebar.directCall") : roomState.room_id}</span>
+            <span class="room-name">{roomState.room_id.startsWith("call_") ? t("sidebar.directCall") : roomState.room_name || roomState.room_id}</span>
             <span class="room-meta">{roomState.room_id.startsWith("call_") ? t("sidebar.privateCallMeta") : t("sidebar.peersConnected", { count: roomState.peers.length })}</span>
           </div>
         </div>
@@ -357,11 +351,7 @@
               title={t("sidebar.startCall")}
               onclick={(e) => {
                 e.stopPropagation();
-                if (onDirectCall) {
-                  onDirectCall(contact.node_id);
-                } else {
-                  onJoinRoom(`room_${contact.node_id.slice(0, 8)}`);
-                }
+                onDirectCall(contact.node_id);
               }}
             >
               📞

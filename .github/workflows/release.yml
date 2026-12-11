@@ -41,13 +41,27 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Install Perl and NASM for vendored OpenSSL (SQLCipher)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command perl -ErrorAction SilentlyContinue) -or -not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install strawberryperl nasm -y --no-progress
+          }
+          $paths = @("C:\Strawberry\perl\bin", "C:\Strawberry\c\bin", "C:\Program Files\NASM")
+          foreach ($p in $paths) {
+            if (Test-Path $p) { Add-Content -Path $env:GITHUB_PATH -Value $p }
+          }
+          $env:Path = ($paths + $env:Path) -join ";"
+          perl -v | Select-Object -First 2
+          nasm -v
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev cmake build-essential lld
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev libdbus-1-dev librsvg2-dev patchelf libasound2-dev cmake build-essential lld
 
       - name: Configure Linux Fast Linker
         if: matrix.platform == 'ubuntu-22.04'
@@ -56,6 +70,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Type check frontend
+        run: npm run check
 
       - name: Build frontend
         run: npm run build

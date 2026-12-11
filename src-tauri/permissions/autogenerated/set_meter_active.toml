@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-meter-active"
+description = "Enables the set_meter_active command without any pre-configured scope."
+commands.allow = ["set_meter_active"]
+
+[[permission]]
+identifier = "deny-set-meter-active"
+description = "Denies the set_meter_active command without any pre-configured scope."
+commands.deny = ["set_meter_active"]

@@ -25,6 +25,7 @@ export interface PeerInfo {
 
 export interface RoomState {
   room_id: string;
+  room_name: string;
   host_node_id: string;
   peers: PeerInfo[];
   ticket?: string | null;

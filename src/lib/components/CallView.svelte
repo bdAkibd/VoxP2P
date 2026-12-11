@@ -87,7 +87,7 @@
     <div class="call-view-header">
       <div class="call-title-wrap">
         <span class="live-dot"></span>
-        <span class="room-title">{t("call.roomLabel", { id: roomState.room_id })}</span>
+        <span class="room-title">{t("call.roomLabel", { id: roomState.room_name || roomState.room_id })}</span>
         <span class="peer-count">{t("call.activePeers", { count: roomState.peers.length, peers: roomState.peers.length === 1 ? t("call.peerSingular") : t("call.peerPlural") })}</span>
       </div>
       <div class="call-header-right">

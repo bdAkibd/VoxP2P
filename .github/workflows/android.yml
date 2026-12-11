@@ -16,8 +16,25 @@ jobs:
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: '29.0.14206865'
 
     steps:
+      - name: Require signing secrets for release tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEY_ALIAS ANDROID_KEYSTORE_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::$name is required to build an Android release tag."
+              exit 1
+            fi
+          done
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -30,18 +47,18 @@ jobs:
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'ndk;26.1.10909125 platforms;android-34 build-tools;34.0.0'
+          packages: 'ndk;${{ env.NDK_VERSION }} platforms;android-34 build-tools;34.0.0'
 
       - name: Configure Android NDK & SDK Environment
         run: |
-          NDK_DIR="$ANDROID_HOME/ndk/26.1.10909125"
+          NDK_DIR="$ANDROID_HOME/ndk/$NDK_VERSION"
           if [ ! -d "$NDK_DIR" ]; then
-            echo "Installing NDK 26.1.10909125 via sdkmanager..."
-            sdkmanager --install "ndk;26.1.10909125"
+            sdkmanager --install "ndk;$NDK_VERSION"
           fi
-          echo "NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> $GITHUB_ENV
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> $GITHUB_ENV
-          echo "$ANDROID_HOME/ndk/26.1.10909125/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
           # Locate Android Build-Tools (zipalign, apksigner) and export to PATH
           BUILD_TOOLS_DIR=$(ls -d $ANDROID_HOME/build-tools/* 2>/dev/null | sort -V | tail -n 1)
@@ -61,10 +78,10 @@ jobs:
           org.gradle.caching=true
           EOF
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install Rust stable with Android targets
@@ -76,7 +93,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
-          targets: 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android'
 
       - name: Install system build dependencies
         run: |
@@ -85,6 +101,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Type check frontend
+        run: npm run check
 
       - name: Build frontend
         run: npm run build
@@ -168,13 +187,29 @@ jobs:
 
           chmod +x src-tauri/gen/android/gradlew 2>/dev/null || true
 
-      - name: Build Tauri Android APK
+      - name: Build installable debug APKs
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: npm run tauri android build -- --apk --debug --ci --target aarch64 armv7 x86_64 --split-per-abi
+
+      - name: Verify and collect debug APKs
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-android
+          while IFS= read -r -d '' apk; do
+            apksigner verify "$apk"
+            cp "$apk" dist-android/
+          done < <(find src-tauri/gen/android/app/build/outputs/apk -type f -path '*/debug/*.apk' -print0)
+
+      - name: Build Tauri Android release APKs
+        if: startsWith(github.ref, 'refs/tags/v')
         run: npm run tauri android build -- --apk --ci --target aarch64 armv7 x86_64 --split-per-abi
         env:
           NDK_HOME: ${{ env.NDK_HOME }}
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
 
       - name: Align, Sign and Verify APKs
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -199,30 +234,13 @@ jobs:
             exit 1
           fi
 
-          KEYSTORE_PATH="/tmp/release.keystore"
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo ">>> [Sign] Found ANDROID_KEYSTORE_BASE64 secret. Decoding production keystore..."
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-            KEY_ALIAS="${ANDROID_KEY_ALIAS:-voxp2p}"
-            STORE_PASS="${ANDROID_KEYSTORE_PASSWORD}"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$STORE_PASS}"
-          else
-            echo ">>> [Sign] No ANDROID_KEYSTORE_BASE64 secret provided."
-            echo ">>> [Sign] Generating autonomous CI release keystore via keytool (RSA 2048, 10,000 days validity)..."
-            KEY_ALIAS="voxp2p-ci"
-            STORE_PASS="voxp2p_ci_pass_2026"
-            KEY_PASS="voxp2p_ci_pass_2026"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_PATH" \
-              -storetype PKCS12 \
-              -alias "$KEY_ALIAS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$STORE_PASS" \
-              -keypass "$KEY_PASS" \
-              -dname "CN=VoxP2P CI, OU=Mobile Release, O=VoxP2P, L=OpenSource, ST=Global, C=US"
-          fi
+          KEYSTORE_PATH=$(mktemp)
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+          echo ">>> [Sign] Decoding release keystore from secret..."
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          STORE_PASS="$ANDROID_KEYSTORE_PASSWORD"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-$STORE_PASS}"
 
           mkdir -p dist-android
           APP_VERSION=$(node -p "require('./package.json').version")
@@ -299,17 +317,14 @@ jobs:
             echo ">>> Successfully verified and created: $out_apk"
           done
 
-          # Securely cleanup keystore
-          rm -f "$KEYSTORE_PATH"
-
           echo "========================================================"
           echo "Generated signed release artifacts:"
           ls -lh dist-android/
 
-      - name: Upload Signed APK Artifacts
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: voxp2p-android-signed-apks
+          name: voxp2p-android-apks
           path: dist-android/*.apk
           if-no-files-found: error
 

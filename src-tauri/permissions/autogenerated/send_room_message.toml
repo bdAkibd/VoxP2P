@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-send-room-message"
+description = "Enables the send_room_message command without any pre-configured scope."
+commands.allow = ["send_room_message"]
+
+[[permission]]
+identifier = "deny-send-room-message"
+description = "Denies the send_room_message command without any pre-configured scope."
+commands.deny = ["send_room_message"]

@@ -134,16 +134,32 @@ pub enum DmPayload {
 
 pub type DirectMessageEnvelope = DmPayload;
 
+fn matches_delivery_ack(reply: &DmPayload, expected_id: &str) -> bool {
+    matches!(reply, DmPayload::DeliveryAck { message_id } if message_id == expected_id)
+}
+
+/// Upper bound for a single framed DM payload. Attachments travel as blobs, never inside a frame.
+pub const MAX_DM_FRAME_BYTES: usize = 256 * 1024;
+const MAX_INCOMING_DM_CONNECTIONS: usize = 64;
+const MAX_INCOMING_DM_CONNECTIONS_PER_PEER: usize = 4;
+const MAX_DM_STREAMS_PER_CONNECTION: usize = 8;
+const MAX_DM_STREAMS_PER_PEER_PER_SECOND: u16 = 32;
+const DM_STREAM_TIMEOUT: Duration = Duration::from_secs(8);
+const DM_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Writes a 4-byte big-endian length prefix followed by the JSON-encoded payload.
 pub async fn write_framed_payload<T: Serialize>(
     send: &mut iroh::endpoint::SendStream,
     payload: &T,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let data = serde_json::to_vec(payload)?;
+    if data.len() > MAX_DM_FRAME_BYTES {
+        return Err("DM frame exceeds the 256 KiB limit".into());
+    }
     let len = (data.len() as u32).to_be_bytes();
     send.write_all(&len).await?;
     send.write_all(&data).await?;
-    let _ = send.finish();
+    send.finish()?;
     Ok(())
 }
 
@@ -162,11 +178,13 @@ pub async fn read_framed_payload(
         return Ok(payload);
     }
     let len = u32::from_be_bytes(prefix) as usize;
-    if len > 10 * 1024 * 1024 {
-        return Err("Payload too large".into());
+    if len > MAX_DM_FRAME_BYTES {
+        return Err(format!("DM frame of {len} bytes exceeds limit").into());
     }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf).await?;
+    let buf = recv.read_to_end(len).await?;
+    if buf.len() != len {
+        return Err("Incomplete DM frame".into());
+    }
     let payload = serde_json::from_slice::<DmPayload>(&buf)?;
     Ok(payload)
 }
@@ -366,6 +384,17 @@ async fn record_peer_backoff_failure(
 }
 
 /// Protocol handler for accepting 1-on-1 direct messages over QUIC.
+struct DmStreamWindow {
+    started_at: Instant,
+    counts: HashMap<String, u16>,
+}
+
+struct DmInboundLimits {
+    connections: tokio::sync::Semaphore,
+    peer_connections: tokio::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>,
+    streams: tokio::sync::Mutex<DmStreamWindow>,
+}
+
 #[derive(Clone)]
 pub struct DirectMessageHandler {
     db: Database,
@@ -376,6 +405,8 @@ pub struct DirectMessageHandler {
     blobs_store: Arc<RwLock<Option<MemStore>>>,
     outbox_notify: Arc<tokio::sync::Notify>,
     peer_backoff: Arc<RwLock<HashMap<String, PeerBackoffState>>>,
+    local_node_id: Arc<RwLock<String>>,
+    limits: Arc<DmInboundLimits>,
 }
 
 impl fmt::Debug for DirectMessageHandler {
@@ -392,6 +423,18 @@ impl DirectMessageHandler {
         peer_id: &str,
         payload: DmPayload,
     ) -> Option<DmPayload> {
+        if !matches!(&payload, DmPayload::DeliveryAck { .. })
+            && !self.db.dm_contact_accepted(peer_id).unwrap_or(false)
+        {
+            if matches!(&payload, DmPayload::DirectMessage { .. } | DmPayload::DirectCallRing { .. })
+                && self.db.record_dm_contact_request(peer_id).unwrap_or(false)
+                && let Some(app) = &*self.app_handle.read().await
+            {
+                use tauri::Emitter;
+                let _ = app.emit("dm-contact-requests://updated", ());
+            }
+            return None;
+        }
         match payload {
             DmPayload::DirectMessage { mut message } => {
                 // Normalize sender_id and chat_id to the cryptographically authenticated peer_id
@@ -399,20 +442,13 @@ impl DirectMessageHandler {
                 message.chat_id = peer_id.to_string();
                 message.delivered = 1;
 
-                // Ensure sender exists in contacts table and notify UI when newly created
-                let contact_created = match self.db.get_contact(peer_id) {
-                    Ok(None) => self.db.handle_profile_handshake(peer_id, "", None).is_ok(),
-                    _ => false,
-                };
-                if contact_created {
-                    if let Some(ref app) = *self.app_handle.read().await {
-                        use tauri::Emitter;
-                        let _ = app.emit("contacts://updated", ());
-                    }
+                let inserted = self.db.insert_message_if_absent(&message).ok()?;
+                if !inserted && !matches!(
+                    self.db.get_message(&message.id),
+                    Ok(Some(stored)) if stored.chat_id == peer_id && stored.sender_id == peer_id
+                ) {
+                    return None;
                 }
-
-                // Use INSERT OR IGNORE so duplicate deliveries never overwrite local flags (e.g. is_edited)
-                let inserted = self.db.insert_message_if_absent(&message).unwrap_or(false);
 
                 // Peer is confirmed online: reset backoff and wake outbox flush immediately
                 reset_peer_backoff(&self.peer_backoff, peer_id).await;
@@ -437,8 +473,19 @@ impl DirectMessageHandler {
                 })
             }
             DmPayload::DeliveryAck { message_id } => {
+                let local_id = self.local_node_id.read().await;
+                let addressed_to_peer = matches!(
+                    self.db.get_message(&message_id),
+                    Ok(Some(ref m)) if m.chat_id == peer_id && m.sender_id == *local_id
+                );
+                drop(local_id);
+                if !addressed_to_peer {
+                    eprintln!("[DM] Ignoring DeliveryAck {message_id} from {peer_id}: not addressed to this peer");
+                    return None;
+                }
                 if let Err(e) = self.db.mark_message_delivered(&message_id) {
                     eprintln!("[DM] Failed to mark message {message_id} delivered: {e}");
+                    return None;
                 }
                 self.outbox_notify.notify_one();
                 if let Some(ref app) = *self.app_handle.read().await {
@@ -522,6 +569,11 @@ impl DirectMessageHandler {
                     return None;
                 }
 
+                let invitation = crate::network::room::RoomTicket::from_ticket_string(&room_ticket).ok()?;
+                if !invitation.matches_direct_call(peer_id, &self.local_node_id.read().await) {
+                    return None;
+                }
+
                 reset_peer_backoff(&self.peer_backoff, peer_id).await;
                 self.outbox_notify.notify_one();
                 if let Some(ref app) = *self.app_handle.read().await {
@@ -542,11 +594,9 @@ impl DirectMessageHandler {
                 message_id,
                 new_content,
             } => {
-                if let Ok(Some(msg)) = self.db.get_message(&message_id) {
-                    if msg.sender_id == peer_id {
-                        if let Err(e) = self.db.edit_message(&message_id, &new_content) {
-                            eprintln!("[DM] Failed to apply MessageEdited for {message_id}: {e}");
-                        }
+                if let Some(msg) = self.db.get_message(&message_id).ok()? {
+                    if msg.sender_id == peer_id && msg.chat_id == peer_id {
+                        self.db.edit_message(&message_id, &new_content).ok()?;
                         if let Some(ref app) = *self.app_handle.read().await {
                             use tauri::Emitter;
                             let _ = app.emit(
@@ -562,16 +612,17 @@ impl DirectMessageHandler {
                             "[DM] Rejected MessageEdited for {message_id}: sender_id={} != remote_id={peer_id}",
                             msg.sender_id
                         );
+                        return None;
                     }
+                } else {
+                    return None;
                 }
                 Some(DmPayload::DeliveryAck { message_id })
             }
             DmPayload::MessageDeleted { message_id } => {
-                if let Ok(Some(msg)) = self.db.get_message(&message_id) {
-                    if msg.sender_id == peer_id {
-                        if let Err(e) = self.db.delete_message(&message_id) {
-                            eprintln!("[DM] Failed to apply MessageDeleted for {message_id}: {e}");
-                        }
+                if let Some(msg) = self.db.get_message(&message_id).ok()? {
+                    if msg.sender_id == peer_id && msg.chat_id == peer_id {
+                        self.db.delete_message(&message_id).ok()?;
                         if let Some(ref app) = *self.app_handle.read().await {
                             use tauri::Emitter;
                             let _ = app.emit(
@@ -586,6 +637,7 @@ impl DirectMessageHandler {
                             "[DM] Rejected MessageDeleted for {message_id}: sender_id={} != remote_id={peer_id}",
                             msg.sender_id
                         );
+                        return None;
                     }
                 }
                 Some(DmPayload::DeliveryAck { message_id })
@@ -602,31 +654,65 @@ impl ProtocolHandler for DirectMessageHandler {
         let handler = self.clone();
 
         async move {
+            let Ok(_connection_slot) = handler.limits.connections.try_acquire() else {
+                connection.close(0u32.into(), b"DM connection limit");
+                return Ok(());
+            };
             let peer_id = connection.remote_id().to_string();
-            eprintln!("[DM] Accepted incoming DM_ALPN connection from {peer_id}");
-            reset_peer_backoff(&handler.peer_backoff, &peer_id).await;
-            handler.outbox_notify.notify_one();
+            let peer_slots = {
+                let mut peers = handler.limits.peer_connections.lock().await;
+                peers.retain(|_, slots| slots.strong_count() > 0);
+                if let Some(slots) = peers.get(&peer_id).and_then(std::sync::Weak::upgrade) {
+                    slots
+                } else {
+                    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INCOMING_DM_CONNECTIONS_PER_PEER));
+                    peers.insert(peer_id.clone(), Arc::downgrade(&slots));
+                    slots
+                }
+            };
+            let Ok(_peer_slot) = peer_slots.try_acquire_owned() else {
+                connection.close(0u32.into(), b"DM peer connection limit");
+                return Ok(());
+            };
+            let streams = Arc::new(tokio::sync::Semaphore::new(MAX_DM_STREAMS_PER_CONNECTION));
 
             loop {
-                match connection.accept_bi().await {
-                    Ok((mut send, mut recv)) => {
+                match tokio::time::timeout(DM_CONNECTION_IDLE_TIMEOUT, connection.accept_bi()).await {
+                    Ok(Ok((mut send, mut recv))) => {
+                        let Ok(slot) = streams.clone().try_acquire_owned() else { continue };
+                        let allowed = {
+                            let mut window = handler.limits.streams.lock().await;
+                            if window.started_at.elapsed() >= Duration::from_secs(1) {
+                                window.started_at = Instant::now();
+                                window.counts.clear();
+                            }
+                            if window.counts.len() >= 1024 && !window.counts.contains_key(&peer_id) {
+                                false
+                            } else {
+                                let count = window.counts.entry(peer_id.clone()).or_default();
+                                *count = count.saturating_add(1);
+                                *count <= MAX_DM_STREAMS_PER_PEER_PER_SECOND
+                            }
+                        };
+                        if !allowed { continue; }
                         let h = handler.clone();
                         let pid = peer_id.clone();
                         let task = async move {
-                            match read_framed_payload(&mut recv).await {
-                                Ok(payload) => {
-                                    if let Some(reply) = h.handle_incoming_payload(&pid, payload).await {
-                                        if let Err(e) = write_framed_payload(&mut send, &reply).await {
-                                            eprintln!("[DM] Failed to write reply to {pid}: {e}");
+                            let _slot = slot;
+                            let _ = tokio::time::timeout(DM_STREAM_TIMEOUT, async {
+                                match read_framed_payload(&mut recv).await {
+                                    Ok(payload) => {
+                                        if let Some(reply) = h.handle_incoming_payload(&pid, payload).await {
+                                            if let Err(e) = write_framed_payload(&mut send, &reply).await {
+                                                eprintln!("[DM] Failed to write reply to {pid}: {e}");
+                                            }
+                                        } else {
+                                            let _ = send.finish();
                                         }
-                                    } else {
-                                        let _ = send.finish();
                                     }
+                                    Err(e) => eprintln!("[DM] Failed to read framed payload from {pid}: {e}"),
                                 }
-                                Err(e) => {
-                                    eprintln!("[DM] Failed to read framed payload from {pid}: {e}");
-                                }
-                            }
+                            }).await;
                         };
 
                         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -635,10 +721,7 @@ impl ProtocolHandler for DirectMessageHandler {
                             tauri::async_runtime::spawn(task);
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[DM] Connection accept_bi ended for {peer_id}: {e}");
-                        break;
-                    }
+                    _ => break,
                 }
             }
             Ok(())
@@ -755,7 +838,23 @@ impl FileTransferManager {
             blobs_store: self.blobs_store.clone(),
             outbox_notify: self.outbox_notify.clone(),
             peer_backoff: self.peer_backoff.clone(),
+            local_node_id: self.local_node_id.clone(),
+            limits: Arc::new(DmInboundLimits {
+                connections: tokio::sync::Semaphore::new(MAX_INCOMING_DM_CONNECTIONS),
+                peer_connections: tokio::sync::Mutex::new(HashMap::new()),
+                streams: tokio::sync::Mutex::new(DmStreamWindow {
+                    started_at: Instant::now(),
+                    counts: HashMap::new(),
+                }),
+            }),
         }
+    }
+
+    pub async fn clear_transport(&self, local_node_id: &str) {
+        *self.local_node_id.write().await = local_node_id.to_string();
+        *self.endpoint.write().await = None;
+        *self.blobs_store.write().await = None;
+        self.dm_connections.write().await.clear();
     }
 
     /// Imports a file from disk into local `iroh-blobs` store, computes Blake3 hash and ticket,
@@ -903,6 +1002,18 @@ impl FileTransferManager {
             is_edited: 0,
         };
 
+        let frame = DmPayload::DirectMessage { message: msg.clone() };
+        if serde_json::to_vec(&frame).map_err(|error| error.to_string())?.len() > MAX_DM_FRAME_BYTES {
+            return Err("DM frame exceeds the 256 KiB limit".to_string());
+        }
+        // An explicitly initiated conversation can receive a reply.
+        if self.db.accept_dm_contact(recipient_node_id).map_err(|e| e.to_string())?
+            && let Some(app) = &*self.app_handle.read().await
+        {
+            use tauri::Emitter;
+            let _ = app.emit("dm-contact-requests://updated", ());
+            let _ = app.emit("contacts://updated", ());
+        }
         // Insert into SQLite with delivered = 0
         self.db.insert_message(&msg).map_err(|e| e.to_string())?;
 
@@ -1043,6 +1154,15 @@ impl FileTransferManager {
         recipient_node_id: &str,
         payload: &DmPayload,
     ) -> Result<(), String> {
+        if conn.remote_id().to_string() != recipient_node_id {
+            return Err("DM connection is authenticated as a different peer".to_string());
+        }
+        let expected_id = match payload {
+            DmPayload::DirectMessage { message } => message.id.as_str(),
+            DmPayload::MessageEdited { message_id, .. } | DmPayload::MessageDeleted { message_id } => message_id,
+            DmPayload::DirectCallRing { .. } => "ring",
+            _ => return Err("This DM payload does not expect a delivery acknowledgement".to_string()),
+        };
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -1053,15 +1173,9 @@ impl FileTransferManager {
             .map_err(|e| format!("write_framed_payload failed for {recipient_node_id}: {e}"))?;
 
         match tokio::time::timeout(DM_ACK_TIMEOUT, read_framed_payload(&mut recv)).await {
-            Ok(Ok(_ack)) => Ok(()),
-            Ok(Err(e)) => {
-                let err_str = e.to_string();
-                if err_str.contains("eof") || err_str.contains("EOF") || err_str.contains("finished") {
-                    Ok(())
-                } else {
-                    Err(format!("Ack read failed for {recipient_node_id}: {e}"))
-                }
-            }
+            Ok(Ok(reply)) if matches_delivery_ack(&reply, expected_id) => Ok(()),
+            Ok(Ok(_)) => Err(format!("Unexpected acknowledgement from {recipient_node_id}")),
+            Ok(Err(e)) => Err(format!("Ack read failed for {recipient_node_id}: {e}")),
             Err(_) => Err(format!("Ack timed out for {recipient_node_id}")),
         }
     }
@@ -1225,7 +1339,7 @@ impl FileTransferManager {
                 .await;
 
                 match ack_res {
-                    Ok(Ok(DmPayload::DeliveryAck { message_id })) if message_id == msg.id => {
+                    Ok(Ok(reply)) if matches_delivery_ack(&reply, &msg.id) => {
                         if let Err(e) = self.db.mark_message_delivered(&msg.id) {
                             eprintln!("[DM] Failed to mark message {} delivered in DB: {e}", msg.id);
                         }
@@ -1823,19 +1937,9 @@ impl FileTransferManager {
             serde_json::from_slice(&bytes).map_err(|e| format!("Failed to deserialize sync package: {e}"))?
         };
 
-        let mut contacts_imported = 0;
-        for c in package.contacts {
-            if self.db.insert_or_update_contact(&c).is_ok() {
-                contacts_imported += 1;
-            }
-        }
-
-        let mut messages_imported = 0;
-        for m in package.messages {
-            if self.db.insert_message(&m).is_ok() {
-                messages_imported += 1;
-            }
-        }
+        let (contacts_imported, messages_imported) = self.db
+            .import_sync_data(None, &package.contacts, &package.messages, &[])
+            .map_err(|error| error.to_string())?;
 
         Ok(ImportSyncResult {
             contacts_imported,
@@ -1996,7 +2100,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_incoming_dm_normalizes_chat_and_sender_id_and_creates_contact() {
+    async fn test_incoming_dm_requires_approval_and_normalizes_sender() {
         let peer_a_id = "peer_a_authenticated_node_id".to_string();
         let peer_b_id = "peer_b_local_node_id".to_string();
 
@@ -2017,6 +2121,17 @@ mod tests {
             delivered: 0,
             is_edited: 0,
         };
+
+        // A room may know the profile without having approved private messages.
+        db_b.handle_profile_handshake(&peer_a_id, "A", None).unwrap();
+        let pending_reply = handler_b
+            .handle_incoming_payload(&peer_a_id, DmPayload::DirectMessage { message: wire_msg.clone() })
+            .await;
+        assert!(pending_reply.is_none());
+        assert!(db_b.get_message(&wire_msg.id).unwrap().is_none());
+        assert_eq!(db_b.get_dm_contact_requests().unwrap(), vec![peer_a_id.clone()]);
+        db_b.accept_dm_contact(&peer_a_id).unwrap();
+        assert!(db_b.get_dm_contact_requests().unwrap().is_empty());
 
         let reply = handler_b
             .handle_incoming_payload(
@@ -2043,11 +2158,12 @@ mod tests {
         // Must NOT be stored under peer_b_id
         assert!(db_b.get_messages_for_chat(&peer_b_id, 50).unwrap().is_empty());
 
-        // Contact for peer A must have been auto-created
+        // The approved contact is available to the chat.
         let contact_a = db_b.get_contact(&peer_a_id).unwrap();
         assert!(contact_a.is_some());
 
-        // Unauthorized peer C trying to edit or delete peer A's message must be rejected
+        // An approved but different peer cannot edit or delete A's message.
+        db_b.accept_dm_contact("peer_c_attacker").unwrap();
         handler_b
             .handle_incoming_payload(
                 "peer_c_attacker",
@@ -2177,6 +2293,15 @@ mod tests {
 
         lookup_a.add_endpoint_info(ep_b.addr());
         lookup_b.add_endpoint_info(ep_a.addr());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while db_b.get_dm_contact_requests().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "Expected a DM contact request");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(db_b.get_message(&offline_msg.id).unwrap().is_none());
+        assert_eq!(db_a.get_message(&offline_msg.id).unwrap().unwrap().delivered, 0);
+        db_b.accept_dm_contact(&id_a).unwrap();
 
         // Wait for A's outbox watcher to automatically deliver the offline message once backoff expires
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -2342,5 +2467,17 @@ mod tests {
             ft.resolve_download_path(abs.to_str().unwrap(), "abc123", Some("ignored.bin")),
             abs
         );
+    }
+
+    #[test]
+    fn delivery_ack_must_match_the_requested_operation() {
+        let ack = DmPayload::DeliveryAck { message_id: "message-a".into() };
+        assert!(matches_delivery_ack(&ack, "message-a"));
+        assert!(!matches_delivery_ack(&ack, "message-b"));
+        let edit = DmPayload::MessageEdited {
+            message_id: "message-a".into(),
+            new_content: "edit".into(),
+        };
+        assert!(!matches_delivery_ack(&edit, "message-a"));
     }
 }

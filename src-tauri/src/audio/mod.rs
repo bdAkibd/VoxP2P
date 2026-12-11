@@ -355,7 +355,7 @@ impl AudioManager {
 
     pub fn set_peer_volume(&self, node_id: &str, volume: f32) -> Result<(), String> {
         let clamped = volume.clamp(0.0, 2.0);
-        self.mixer.add_or_update_peer(node_id, clamped);
+        self.mixer.add_or_update_peer(node_id, clamped)?;
 
         // Persist to contacts SQLite database table
         if let Err(e) = self.db.update_contact_volume(node_id, clamped as f64) {
@@ -367,6 +367,14 @@ impl AudioManager {
 
     pub fn get_peer_volume(&self, node_id: &str) -> Option<f32> {
         self.mixer.get_peer_volume(node_id)
+    }
+
+    pub fn remove_room_peer(&self, node_id: &str) {
+        self.mixer.remove_peer(node_id);
+    }
+
+    pub fn clear_room_audio(&self) {
+        self.mixer.clear_peers();
     }
 
     pub fn set_master_volume(&self, volume: f32) {
@@ -462,7 +470,7 @@ impl AudioManager {
                 Ok(Some(contact)) => contact.custom_volume as f32,
                 _ => 1.0,
             };
-            self.mixer.add_or_update_peer(&packet.sender_id, initial_vol);
+            self.mixer.add_or_update_peer(&packet.sender_id, initial_vol)?;
         }
 
         self.mixer.handle_audio_packet(packet)

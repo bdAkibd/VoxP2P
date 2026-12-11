@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-room-ticket"
+description = "Enables the get_room_ticket command without any pre-configured scope."
+commands.allow = ["get_room_ticket"]
+
+[[permission]]
+identifier = "deny-get-room-ticket"
+description = "Denies the get_room_ticket command without any pre-configured scope."
+commands.deny = ["get_room_ticket"]

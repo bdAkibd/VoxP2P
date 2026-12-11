@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-dm-contact-request"
+description = "Enables the dismiss_dm_contact_request command without any pre-configured scope."
+commands.allow = ["dismiss_dm_contact_request"]
+
+[[permission]]
+identifier = "deny-dismiss-dm-contact-request"
+description = "Denies the dismiss_dm_contact_request command without any pre-configured scope."
+commands.deny = ["dismiss_dm_contact_request"]

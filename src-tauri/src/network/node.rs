@@ -267,6 +267,11 @@ impl NodeManager {
         self.identity_sync.read().unwrap().clone()
     }
 
+    /// Shared identity handle that is updated in place when the identity is reloaded (device sync import).
+    pub fn identity_handle(&self) -> Arc<std::sync::RwLock<(SecretKey, String)>> {
+        self.identity_sync.clone()
+    }
+
     fn load_or_create_identity(
         db: &Database,
     ) -> Result<(SecretKey, LocalProfile), Box<dyn std::error::Error + Send + Sync>> {
@@ -431,7 +436,9 @@ impl NodeManager {
         let blobs = BlobsProtocol::new(&blobs_store, None);
 
         // Initialize iroh-gossip protocol
-        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let gossip = Gossip::builder()
+            .max_message_size(crate::network::room::MAX_GOSSIP_ENVELOPE_BYTES)
+            .spawn(endpoint.clone());
 
         // Spawn ALPN router for accepting blobs, gossip, direct messages, device sync, and audio datagrams
         let router = Router::builder(endpoint.clone())
@@ -574,31 +581,15 @@ impl NodeManager {
 
     pub async fn add_contact(&self, node_id: String) -> Result<Contact, String> {
         // Validate that node_id is a valid Ed25519 public key
-        let peer_pk = PublicKey::from_str(&node_id)
+        let peer_pk = PublicKey::from_str(node_id.trim())
             .map_err(|e| format!("Invalid node ID format: {e}"))?;
-
-        let short_id = if node_id.len() >= 4 {
-            &node_id[..4]
-        } else {
-            &node_id
-        };
-        let nickname = format!("Peer_{}", short_id);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        let contact = Contact {
-            node_id: node_id.clone(),
-            nickname,
-            avatar_path: None,
-            custom_volume: 1.0,
-            last_seen: now,
-        };
-
-        self.db
-            .insert_or_update_contact(&contact)
-            .map_err(|e| e.to_string())?;
+        if peer_pk == self.get_secret_key().await.public() {
+            return Err("Cannot add your own node as a contact".to_string());
+        }
+        let node_id = peer_pk.to_string();
+        self.db.accept_dm_contact(&node_id).map_err(|e| e.to_string())?;
+        let contact = self.db.get_contact(&node_id).map_err(|e| e.to_string())?
+            .ok_or("Contact was removed")?;
 
         self.record_peer_connection(peer_pk).await;
 

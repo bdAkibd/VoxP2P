@@ -3,9 +3,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, Key, KeyInit, Nonce};
 use iroh::{
     endpoint::Connection,
-    SecretKey,
+    PublicKey, SecretKey,
 };
 use qrcode::render::svg;
 use qrcode::QrCode;
@@ -18,8 +20,11 @@ use crate::network::node::{NodeAddr, NodeManager};
 use crate::storage::db::Database;
 use crate::storage::models::{Contact, LocalProfile, Message};
 
-pub const SYNC_ALPN: &[u8] = b"/p2pchat/sync/1";
+pub const SYNC_ALPN: &[u8] = b"/p2pchat/sync/2";
 pub const SYNC_TIMEOUT_SECS: u64 = 120;
+const MAX_SYNC_TICKET_BYTES: usize = 512;
+const MAX_SYNC_PAYLOAD_BYTES: usize = 100 * 1024 * 1024;
+const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceSyncTicketPayload {
@@ -29,23 +34,11 @@ pub struct DeviceSyncTicketPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncRequest {
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncResponse {
-    pub success: bool,
-    pub error: Option<String>,
-    pub payload: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncBundle {
-    pub secret_key_bytes: Vec<u8>,
     pub profile: LocalProfile,
     pub avatar_bytes: Option<Vec<u8>>,
     pub contacts: Vec<Contact>,
+    pub approved_contacts: Vec<String>,
     pub messages: Vec<Message>,
     pub exported_at: i64,
 }
@@ -63,73 +56,43 @@ pub fn derive_sync_key(token: &str) -> [u8; 32] {
     blake3::derive_key("voxp2p-sync-encryption-v1", token.as_bytes())
 }
 
-/// Encrypts plaintext bytes using Blake3 authenticated stream cipher:
-/// Layout: [16-byte random nonce] + [32-byte Blake3 MAC] + [ciphertext]
-pub fn encrypt_sync_bundle(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
-    let nonce = SecretKey::generate().to_bytes()[..16].to_vec();
+const SYNC_NONCE_LEN: usize = 12;
 
-    let mut enc_hasher = blake3::Hasher::new_keyed(key);
-    enc_hasher.update(b"enc:");
-    enc_hasher.update(&nonce);
-    let mut xof = enc_hasher.finalize_xof();
+/// Encrypts the sync bundle with ChaCha20-Poly1305 (AEAD).
+/// Layout: [12-byte random nonce] + [ciphertext with 16-byte Poly1305 tag]
+pub fn encrypt_sync_bundle(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let random = SecretKey::generate().to_bytes();
+    let nonce = &random[..SYNC_NONCE_LEN];
 
-    let mut ciphertext = vec![0u8; plaintext.len()];
-    let mut keystream = vec![0u8; plaintext.len()];
-    xof.fill(&mut keystream);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(nonce), plaintext)
+        .map_err(|_| "Failed to encrypt sync bundle".to_string())?;
 
-    for i in 0..plaintext.len() {
-        ciphertext[i] = plaintext[i] ^ keystream[i];
-    }
-
-    let mut mac_hasher = blake3::Hasher::new_keyed(key);
-    mac_hasher.update(b"mac:");
-    mac_hasher.update(&nonce);
-    mac_hasher.update(&ciphertext);
-    let mac = mac_hasher.finalize();
-
-    let mut result = Vec::with_capacity(16 + 32 + ciphertext.len());
-    result.extend_from_slice(&nonce);
-    result.extend_from_slice(mac.as_bytes());
+    let mut result = Vec::with_capacity(SYNC_NONCE_LEN + ciphertext.len());
+    result.extend_from_slice(nonce);
     result.extend_from_slice(&ciphertext);
-    result
+    Ok(result)
 }
 
-/// Decrypts and verifies the payload using Blake3 authenticated stream cipher.
+/// Decrypts and authenticates the sync bundle. Fails on a wrong key or any modification.
 pub fn decrypt_sync_bundle(key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
-    if payload.len() < 16 + 32 {
+    if payload.len() < SYNC_NONCE_LEN + 16 {
         return Err("Payload too short for decryption".to_string());
     }
-    let nonce = &payload[..16];
-    let expected_mac = &payload[16..48];
-    let ciphertext = &payload[48..];
+    let (nonce, ciphertext) = payload.split_at(SYNC_NONCE_LEN);
 
-    let mut mac_hasher = blake3::Hasher::new_keyed(key);
-    mac_hasher.update(b"mac:");
-    mac_hasher.update(nonce);
-    mac_hasher.update(ciphertext);
-    let mac = mac_hasher.finalize();
-    if mac.as_bytes() != expected_mac {
-        return Err("Integrity check failed: invalid MAC or wrong sync key".to_string());
-    }
-
-    let mut enc_hasher = blake3::Hasher::new_keyed(key);
-    enc_hasher.update(b"enc:");
-    enc_hasher.update(nonce);
-    let mut xof = enc_hasher.finalize_xof();
-
-    let mut keystream = vec![0u8; ciphertext.len()];
-    xof.fill(&mut keystream);
-
-    let mut plaintext = vec![0u8; ciphertext.len()];
-    for i in 0..ciphertext.len() {
-        plaintext[i] = ciphertext[i] ^ keystream[i];
-    }
-
-    Ok(plaintext)
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| "Integrity check failed: invalid tag or wrong sync key".to_string())
 }
 
 /// Generates an SVG string representation of the QR code.
 pub fn generate_qr_svg(content: &str) -> Result<String, String> {
+    if content.len() > MAX_SYNC_TICKET_BYTES {
+        return Err("Sync ticket is too large for a reliably scannable QR code".to_string());
+    }
     let code = QrCode::new(content.as_bytes())
         .map_err(|e| format!("Failed to generate QR code: {e}"))?;
     let image = code
@@ -139,6 +102,45 @@ pub fn generate_qr_svg(content: &str) -> Result<String, String> {
         .light_color(svg::Color("#ffffff"))
         .build();
     Ok(image)
+}
+
+fn make_ticket(addr: &NodeAddr, token: &[u8; 32]) -> String {
+    let relay = addr.relay_urls().next().map(ToString::to_string).unwrap_or_default();
+    let ip = addr.ip_addrs().find(|addr| addr.is_ipv4()).or_else(|| addr.ip_addrs().next())
+        .map(ToString::to_string).unwrap_or_default();
+    format!(
+        "p2psync://v2/{}/{}/{}/{}",
+        URL_SAFE_NO_PAD.encode(addr.id.as_bytes()),
+        URL_SAFE_NO_PAD.encode(token),
+        URL_SAFE_NO_PAD.encode(relay),
+        ip,
+    )
+}
+
+fn parse_ticket(ticket: &str) -> Result<(NodeAddr, [u8; 32]), String> {
+    let invalid = || "Invalid or unsupported sync ticket".to_string();
+    let ticket = ticket.trim();
+    if ticket.len() > MAX_SYNC_TICKET_BYTES {
+        return Err(invalid());
+    }
+    let parts: Vec<_> = ticket.strip_prefix("p2psync://v2/").ok_or_else(invalid)?.split('/').collect();
+    let [id, token, relay, ip] = parts.as_slice() else { return Err(invalid()) };
+    let decode_key = |encoded: &str| -> Result<[u8; 32], String> {
+        URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?.try_into().map_err(|_| invalid())
+    };
+    let mut addr = NodeAddr::new(PublicKey::from_bytes(&decode_key(id)?).map_err(|_| invalid())?);
+    if !relay.is_empty() {
+        let relay = URL_SAFE_NO_PAD.decode(relay).map_err(|_| invalid())?;
+        let relay = std::str::from_utf8(&relay).map_err(|_| invalid())?;
+        if !(relay.starts_with("https://") || relay.starts_with("http://")) {
+            return Err(invalid());
+        }
+        addr = addr.with_relay_url(relay.parse().map_err(|_| invalid())?);
+    }
+    if !ip.is_empty() {
+        addr = addr.with_ip_addr(ip.parse().map_err(|_| invalid())?);
+    }
+    Ok((addr, decode_key(token)?))
 }
 
 /// Dynamic sync protocol handler registered on Iroh Router for `SYNC_ALPN`.
@@ -165,7 +167,7 @@ impl iroh::protocol::ProtocolHandler for DynamicSyncHandler {
                 guard.clone()
             };
             if let Some(session) = session_opt {
-                session.handle_incoming_connection(connection).await;
+                let _ = tokio::time::timeout(SYNC_IO_TIMEOUT, session.handle_incoming_connection(connection)).await;
             }
             Ok(())
         }
@@ -173,7 +175,7 @@ impl iroh::protocol::ProtocolHandler for DynamicSyncHandler {
 }
 
 pub struct SyncHostSession {
-    pub token: String,
+    pub token: [u8; 32],
     pub key: [u8; 32],
     pub expires_at: Instant,
     pub db: Database,
@@ -196,51 +198,21 @@ impl SyncHostSession {
             }
         };
 
-        // Read 4-byte length prefix
-        let mut len_buf = [0u8; 4];
-        if let Err(e) = recv.read_exact(&mut len_buf).await {
-            eprintln!("Failed to read sync request len: {e}");
-            return;
-        }
-        let req_len = u32::from_be_bytes(len_buf) as usize;
-        if req_len > 65536 {
-            eprintln!("Sync request len exceeded limit: {req_len}");
-            return;
-        }
-
-        let mut req_bytes = vec![0u8; req_len];
-        if let Err(e) = recv.read_exact(&mut req_bytes).await {
-            eprintln!("Failed to read sync request body: {e}");
+        let mut token = [0; 32];
+        if recv.read_exact(&mut token).await.is_err()
+            || Instant::now() >= self.expires_at
+            || token != self.token
+            || self.completed.swap(true, Ordering::AcqRel)
+        {
+            let _ = send.finish();
             return;
         }
 
-        let req: SyncRequest = match serde_json::from_slice(&req_bytes) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("Invalid sync request JSON: {e}");
-                return;
-            }
+        let (Ok(contacts), Ok(messages), Ok(approved_contacts)) = (
+            self.db.get_contacts(), self.db.get_all_messages(), self.db.get_approved_dm_contacts()
+        ) else {
+            return;
         };
-
-        // Verify token & expiration
-        if Instant::now() > self.expires_at || req.token != self.token {
-            let resp = SyncResponse {
-                success: false,
-                error: Some("Sync token expired or invalid".to_string()),
-                payload: None,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&resp) {
-                let len = (bytes.len() as u32).to_be_bytes();
-                let _ = send.write_all(&len).await;
-                let _ = send.write_all(&bytes).await;
-                let _ = send.finish();
-            }
-            return;
-        }
-
-        // Gather database & profile data
-        let contacts = self.db.get_contacts().unwrap_or_default();
-        let messages = self.db.get_all_messages().unwrap_or_default();
         let local_profile = match self.db.get_local_profile() {
             Ok(Some(p)) => p,
             _ => {
@@ -261,10 +233,10 @@ impl SyncHostSession {
         };
 
         let bundle = SyncBundle {
-            secret_key_bytes: local_profile.secret_key_bytes.clone(),
             profile: local_profile.clone(),
             avatar_bytes,
             contacts,
+            approved_contacts,
             messages,
             exported_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -280,21 +252,20 @@ impl SyncHostSession {
             }
         };
 
-        let encrypted = encrypt_sync_bundle(&self.key, &bundle_bytes);
-        let resp = SyncResponse {
-            success: true,
-            error: None,
-            payload: Some(encrypted),
+        let encrypted = match encrypt_sync_bundle(&self.key, &bundle_bytes) {
+            Ok(enc) => enc,
+            Err(e) => {
+                eprintln!("Failed to encrypt sync bundle: {e}");
+                return;
+            }
         };
-
-        if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-            let len = (resp_bytes.len() as u32).to_be_bytes();
-            let _ = send.write_all(&len).await;
-            let _ = send.write_all(&resp_bytes).await;
-            let _ = send.finish();
+        if encrypted.len() > MAX_SYNC_PAYLOAD_BYTES
+            || send.write_all(&encrypted).await.is_err()
+            || send.finish().is_err()
+            || !matches!(send.stopped().await, Ok(None))
+        {
+            return;
         }
-
-        self.completed.store(true, Ordering::Release);
 
         if let Some(ref app) = self.app_handle {
             use tauri::Emitter;
@@ -323,6 +294,7 @@ pub struct DeviceSyncManager {
     audio_manager: Arc<AudioManager>,
     app_handle: Option<tauri::AppHandle>,
     sync_handler: DynamicSyncHandler,
+    import_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DeviceSyncManager {
@@ -343,11 +315,12 @@ impl DeviceSyncManager {
             audio_manager,
             app_handle,
             sync_handler,
+            import_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     /// Generates a one-time symmetric key, registers an active host listener on `SYNC_ALPN` for 120s,
-    /// and generates a QR SVG of `p2psync://<node_addr_ticket>/<one_time_token>`.
+    /// Generates a compact invitation with the node ID, relay and optional direct address.
     pub async fn start_device_sync_host(&self) -> Result<DeviceSyncTicketPayload, String> {
         let node_addr = self
             .node_manager
@@ -356,18 +329,12 @@ impl DeviceSyncManager {
             .ok_or_else(|| "Node endpoint not initialized or running".to_string())?;
 
         let token_bytes = SecretKey::generate().to_bytes();
-        let one_time_token = data_encoding::HEXLOWER.encode(&token_bytes);
-        let key = derive_sync_key(&one_time_token);
-
-        let node_addr_bytes = serde_json::to_vec(&node_addr)
-            .map_err(|e| format!("Failed to serialize node addr: {e}"))?;
-        let node_addr_ticket = data_encoding::BASE32_NOPAD.encode(&node_addr_bytes);
-
-        let sync_ticket = format!("p2psync://{}/{}", node_addr_ticket, one_time_token);
+        let key = derive_sync_key(&URL_SAFE_NO_PAD.encode(token_bytes));
+        let sync_ticket = make_ticket(&node_addr, &token_bytes);
         let qr_svg = generate_qr_svg(&sync_ticket)?;
 
         let session = Arc::new(SyncHostSession {
-            token: one_time_token,
+            token: token_bytes,
             key,
             expires_at: Instant::now() + Duration::from_secs(SYNC_TIMEOUT_SECS),
             db: self.db.clone(),
@@ -376,7 +343,9 @@ impl DeviceSyncManager {
             completed: AtomicBool::new(false),
         });
 
-        *self.sync_handler.inner.write().await = Some(session.clone());
+        if let Some(previous) = self.sync_handler.inner.write().await.replace(session.clone()) {
+            previous.completed.store(true, Ordering::Release);
+        }
 
         let handler_clone = self.sync_handler.inner.clone();
         tokio::spawn(async move {
@@ -396,147 +365,86 @@ impl DeviceSyncManager {
         })
     }
 
-    /// Connects to the PC over `b"/p2pchat/sync/1"`, authenticates with `one_time_token`,
-    /// downloads and decrypts the account identity and SQLite history, updates local database,
-    /// and reloads the local Iroh endpoint.
+    pub async fn stop_device_sync_host(&self, ticket: &str) -> Result<(), String> {
+        let (_, token) = parse_ticket(ticket)?;
+        let mut active = self.sync_handler.inner.write().await;
+        if active.as_ref().is_some_and(|session| session.token == token)
+            && let Some(session) = active.take()
+        {
+            session.completed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     pub async fn import_from_sync_qr(
         &self,
         qr_string: &str,
     ) -> Result<DeviceSyncImportResult, String> {
-        let clean = qr_string.trim();
-        let payload = clean.strip_prefix("p2psync://").unwrap_or(clean);
-
-        let parts: Vec<&str> = payload.split('/').collect();
-        if parts.len() < 2 {
-            return Err("Invalid sync ticket format. Expected p2psync://<node_addr_ticket>/<token>".to_string());
+        let _import = self.import_lock.try_lock().map_err(|_| "A sync import is already running".to_string())?;
+        let (addr, token) = parse_ticket(qr_string)?;
+        let key = derive_sync_key(&URL_SAFE_NO_PAD.encode(token));
+        let remote_id = addr.id;
+        let enc_payload = tokio::time::timeout(SYNC_IO_TIMEOUT, async {
+            let endpoint = self.node_manager.get_endpoint().await.ok_or("Endpoint not initialized")?;
+            let conn = endpoint.connect(addr, SYNC_ALPN).await
+                .map_err(|e| format!("Failed to connect to sync host: {e}"))?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            send.write_all(&token).await.map_err(|e| e.to_string())?;
+            send.finish().map_err(|e| e.to_string())?;
+            recv.read_to_end(MAX_SYNC_PAYLOAD_BYTES).await.map_err(|e| e.to_string())
+        }).await.map_err(|_| "Sync host timed out".to_string())??;
+        if enc_payload.is_empty() {
+            return Err("The sync host rejected the request. Generate a fresh QR code and try again.".to_string());
         }
-
-        let node_addr_ticket = parts[0].trim();
-        let token = parts[1].trim();
-
-        if node_addr_ticket.is_empty() || token.is_empty() {
-            return Err("Sync ticket contains empty node address or token".to_string());
-        }
-
-        let node_addr_bytes = data_encoding::BASE32_NOPAD
-            .decode(node_addr_ticket.as_bytes())
-            .map_err(|e| format!("Failed to decode node address ticket: {e}"))?;
-
-        let pc_node_addr: NodeAddr = serde_json::from_slice(&node_addr_bytes)
-            .map_err(|e| format!("Failed to parse PC node address: {e}"))?;
-
-        let key = derive_sync_key(token);
-
-        let endpoint = self
-            .node_manager
-            .get_endpoint()
-            .await
-            .ok_or_else(|| "Endpoint not initialized".to_string())?;
-
-        self.node_manager.add_node_addr(pc_node_addr.clone()).await;
-
-        let conn = endpoint
-            .connect(pc_node_addr, SYNC_ALPN)
-            .await
-            .map_err(|e| format!("Failed to connect to PC sync host: {e}"))?;
-
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| format!("Failed to open sync bi-stream: {e}"))?;
-
-        let req = SyncRequest {
-            token: token.to_string(),
-        };
-        let req_bytes = serde_json::to_vec(&req)
-            .map_err(|e| format!("Failed to serialize sync request: {e}"))?;
-        let req_len = (req_bytes.len() as u32).to_be_bytes();
-        send.write_all(&req_len)
-            .await
-            .map_err(|e| format!("Failed to write sync request len: {e}"))?;
-        send.write_all(&req_bytes)
-            .await
-            .map_err(|e| format!("Failed to write sync request body: {e}"))?;
-        send.finish()
-            .map_err(|e| format!("Failed to finish sync request stream: {e}"))?;
-
-        let mut len_buf = [0u8; 4];
-        recv.read_exact(&mut len_buf)
-            .await
-            .map_err(|e| format!("Failed to read sync response len: {e}"))?;
-        let resp_len = u32::from_be_bytes(len_buf) as usize;
-        if resp_len > 100 * 1024 * 1024 {
-            return Err("Sync response exceeded size limit (100MB)".to_string());
-        }
-
-        let mut resp_bytes = vec![0u8; resp_len];
-        recv.read_exact(&mut resp_bytes)
-            .await
-            .map_err(|e| format!("Failed to read sync response body: {e}"))?;
-
-        let resp: SyncResponse = serde_json::from_slice(&resp_bytes)
-            .map_err(|e| format!("Invalid sync response: {e}"))?;
-
-        if !resp.success {
-            return Err(resp
-                .error
-                .unwrap_or_else(|| "Sync failed on host".to_string()));
-        }
-
-        let enc_payload = resp
-            .payload
-            .ok_or_else(|| "Missing sync payload in response".to_string())?;
-
         let decrypted = decrypt_sync_bundle(&key, &enc_payload)?;
         let bundle: SyncBundle = serde_json::from_slice(&decrypted)
             .map_err(|e| format!("Failed to parse sync bundle: {e}"))?;
 
-        // 1. Save local profile with synced identity
-        self.db
-            .save_local_profile(&bundle.profile)
-            .map_err(|e| format!("Failed to save synced local profile: {e}"))?;
+        // Reject identities whose secret key does not belong to the advertised node id
+        let key_bytes: [u8; 32] = bundle
+            .profile
+            .secret_key_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Synced secret key has invalid length".to_string())?;
+        let derived_node_id = SecretKey::from_bytes(&key_bytes).public().to_string();
+        if derived_node_id != bundle.profile.node_id || remote_id.to_string() != derived_node_id {
+            return Err("Synced identity does not match its node id".to_string());
+        }
 
-        // 2. Save avatar file if present
+        // The avatar is content-addressed. A failed database import can leave an unused cache entry.
         if let (Some(hash), Some(bytes)) =
             (&bundle.profile.avatar_hash, &bundle.avatar_bytes)
         {
+            if hash.parse::<iroh_blobs::Hash>().ok() != Some(iroh_blobs::Hash::new(bytes)) {
+                return Err("Synced avatar does not match its hash".to_string());
+            }
             let p = crate::network::file_transfer::avatar_file_path(&self.app_data_dir, hash);
             if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
             }
-            let _ = std::fs::write(p, bytes);
+            tokio::fs::write(p, bytes).await.map_err(|e| e.to_string())?;
         }
 
-        // 3. Import contacts
-        let mut contacts_imported = 0;
-        for c in bundle.contacts {
-            if self.db.insert_or_update_contact(&c).is_ok() {
-                contacts_imported += 1;
-            }
-        }
-
-        // 4. Import messages
-        let mut messages_imported = 0;
-        for m in bundle.messages {
-            if self.db.insert_message(&m).is_ok() {
-                messages_imported += 1;
-            }
-        }
+        let (contacts_imported, messages_imported) = self.db
+            .import_sync_data(Some(&bundle.profile), &bundle.contacts, &bundle.messages, &bundle.approved_contacts)
+            .map_err(|e| format!("Failed to import profile and history: {e}"))?;
 
         let new_node_id = bundle.profile.node_id.clone();
         let new_nickname = bundle.profile.nickname.clone();
 
         // 5. Reload NodeManager identity
-        let profile = self.node_manager.reload_identity().await?;
+        self.ft_manager.clear_transport(&new_node_id).await;
+        let reload = self.node_manager.reload_identity().await;
         if let (Some(ep), Some(store)) = (
             self.node_manager.get_endpoint().await,
             self.node_manager.get_blobs_store().await,
         ) {
             self.ft_manager
-                .set_endpoint_and_store(ep, store, profile.node_id.clone())
+                .set_endpoint_and_store(ep, store, new_node_id.clone())
                 .await;
         }
-        self.audio_manager.set_local_node_id(&profile.node_id);
+        self.audio_manager.set_local_node_id(&new_node_id);
 
         // 6. Notify frontend
         if let Some(ref app) = self.app_handle {
@@ -552,6 +460,7 @@ impl DeviceSyncManager {
             );
         }
 
+        reload.map_err(|error| format!("Profile and history were saved. Restart VoxP2P to reconnect: {error}"))?;
         Ok(DeviceSyncImportResult {
             node_id: new_node_id,
             nickname: new_nickname,
@@ -571,8 +480,8 @@ mod tests {
         let key = derive_sync_key(token);
 
         let data = b"Hello VoxP2P sync payload test string with contacts and messages!";
-        let encrypted = encrypt_sync_bundle(&key, data);
-        assert_ne!(&encrypted[48..], data);
+        let encrypted = encrypt_sync_bundle(&key, data).unwrap();
+        assert_ne!(&encrypted[SYNC_NONCE_LEN..], data);
 
         let decrypted = decrypt_sync_bundle(&key, &encrypted).unwrap();
         assert_eq!(decrypted, data);
@@ -580,13 +489,100 @@ mod tests {
         // Wrong key must fail decryption
         let wrong_key = derive_sync_key("wrong_token");
         assert!(decrypt_sync_bundle(&wrong_key, &encrypted).is_err());
+
+        // Any modification of the ciphertext must be detected
+        let mut tampered = encrypted.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_sync_bundle(&key, &tampered).is_err());
     }
 
     #[test]
     fn test_qr_svg_generation() {
-        let ticket = "p2psync://MFRGGZDFMY======/abcdef123456";
-        let svg = generate_qr_svg(ticket).unwrap();
+        let addr = NodeAddr::new(SecretKey::generate().public())
+            .with_relay_url("https://relay.example.com/".parse().unwrap())
+            .with_ip_addr("127.0.0.1:1234".parse().unwrap());
+        let token = [24; 32];
+        let ticket = make_ticket(&addr, &token);
+        assert_eq!(parse_ticket(&ticket).unwrap(), (addr, token));
+        assert!(parse_ticket(&format!("{ticket}/extra")).is_err());
+        assert!(generate_qr_svg(&"x".repeat(MAX_SYNC_TICKET_BYTES + 1)).is_err());
+        let svg = generate_qr_svg(&ticket).unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[tokio::test]
+    async fn test_qr_import_uses_imported_identity_after_reopening_database() {
+        use iroh::{Endpoint, RelayMode, endpoint::presets, protocol::Router};
+
+        let host_db = Database::new_in_memory().unwrap();
+        let host = NodeManager::new(host_db.clone()).unwrap();
+        let host_key = host.get_secret_key().await;
+        let host_id = host_key.public().to_string();
+        let approved = SecretKey::generate().public().to_string();
+        host_db.accept_dm_contact(&approved).unwrap();
+        let handler = DynamicSyncHandler::default();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(host_key)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind().await.unwrap();
+        let addr = NodeAddr::new(endpoint.id()).with_ip_addr(
+            endpoint.bound_sockets().into_iter()
+                .find(|addr| addr.is_ipv4() && addr.ip().is_loopback()).unwrap(),
+        );
+        let router = Router::builder(endpoint).accept(SYNC_ALPN, handler.clone()).spawn();
+
+        let directory = std::env::temp_dir().join(format!("voxp2p-qr-test-{}", SecretKey::generate().public()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("voxp2p.db");
+        let token = [42; 32];
+        let session = Arc::new(SyncHostSession {
+            token,
+            key: derive_sync_key(&URL_SAFE_NO_PAD.encode(token)),
+            expires_at: Instant::now() + SYNC_IO_TIMEOUT,
+            db: host_db,
+            app_data_dir: directory.clone(),
+            app_handle: None,
+            completed: AtomicBool::new(false),
+        });
+        *handler.inner.write().await = Some(session.clone());
+
+        let db_key = [21; 32];
+        {
+            let db = Database::open_encrypted(&path, &db_key).unwrap();
+            let recipient = NodeManager::new(db.clone()).unwrap();
+            assert_ne!(recipient.get_node_id().await, host_id);
+            recipient.start().await.unwrap();
+            let files = FileTransferManager::new(db.clone(), directory.clone());
+            let audio = AudioManager::with_callback(db.clone(), None);
+            let manager = DeviceSyncManager::new(
+                recipient.clone(), db.clone(), directory.clone(), files, audio, None,
+                handler.clone(),
+            );
+            manager.stop_device_sync_host(&make_ticket(&addr, &[12; 32])).await.unwrap();
+            assert!(!session.completed.load(Ordering::Acquire));
+            let result = manager.import_from_sync_qr(&make_ticket(&addr, &token)).await.unwrap();
+            assert_eq!(result.node_id, host_id);
+            assert!(session.completed.load(Ordering::Acquire));
+            assert!(db.dm_contact_accepted(&approved).unwrap());
+            assert_eq!(recipient.get_endpoint().await.unwrap().id().to_string(), host_id);
+            manager.stop_device_sync_host(&make_ticket(&addr, &token)).await.unwrap();
+            assert!(handler.inner.read().await.is_none());
+            recipient.get_endpoint().await.unwrap().close().await;
+        }
+        {
+            let reopened = Database::open_encrypted(&path, &db_key).unwrap();
+            let restarted = NodeManager::new(reopened).unwrap();
+            assert_eq!(restarted.get_node_id().await, host_id);
+        }
+        router.shutdown().await.unwrap();
+        for file in ["voxp2p.db", "voxp2p.db-wal", "voxp2p.db-shm"] {
+            let _ = std::fs::remove_file(directory.join(file));
+        }
+        let _ = std::fs::remove_dir(directory.join("avatars"));
+        let _ = std::fs::remove_dir(directory);
     }
 }

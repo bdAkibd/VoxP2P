@@ -33,6 +33,7 @@ data-encoding = "2"
 bytes = "1"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 blake3 = "1"
+chacha20poly1305 = "0.10"
 
 # Audio Pipeline
 cpal = "0.18"
@@ -41,10 +42,13 @@ audiopus = "0.3.0-rc.0"
 ringbuf = "0.6"
 
 # Storage
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"

@@ -11,6 +11,7 @@ use crate::network::room::AudioPacket;
 
 pub const JITTER_BUFFER_CAPACITY: usize = OPUS_FRAME_SAMPLES * 10; // 9600 samples (200ms)
 pub const LOOPBACK_BUFFER_CAPACITY: usize = OPUS_FRAME_SAMPLES * 10; // 9600 samples (200ms)
+pub const MAX_MIXER_PEERS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerVolumeLevel {
@@ -254,24 +255,32 @@ impl AudioMixer {
         self.is_deafened.load(Ordering::Acquire)
     }
 
-    pub fn add_or_update_peer(&self, node_id: &str, initial_volume: f32) -> Arc<PeerJitterBuffer> {
+    pub fn add_or_update_peer(
+        &self,
+        node_id: &str,
+        initial_volume: f32,
+    ) -> Result<Arc<PeerJitterBuffer>, String> {
         let mut peers = self.peers.write().unwrap();
         if let Some(peer) = peers.get(node_id) {
             peer.set_volume(initial_volume);
-            peer.clone()
-        } else {
-            let peer = Arc::new(
-                PeerJitterBuffer::new(node_id, initial_volume)
-                    .unwrap_or_else(|_| panic!("Failed to create jitter buffer for {node_id}")),
-            );
-            peers.insert(node_id.to_string(), peer.clone());
-            peer
+            return Ok(peer.clone());
         }
+        if peers.len() >= MAX_MIXER_PEERS {
+            return Err(format!("mixer peer limit of {MAX_MIXER_PEERS} reached"));
+        }
+        let peer = Arc::new(PeerJitterBuffer::new(node_id, initial_volume)?);
+        peers.insert(node_id.to_string(), peer.clone());
+        Ok(peer)
     }
 
     pub fn remove_peer(&self, node_id: &str) {
-        let mut peers = self.peers.write().unwrap();
-        peers.remove(node_id);
+        self.peers.write().unwrap().remove(node_id);
+        self.latest_peer_levels.write().unwrap().remove(node_id);
+    }
+
+    pub fn clear_peers(&self) {
+        self.peers.write().unwrap().clear();
+        self.latest_peer_levels.write().unwrap().clear();
     }
 
     pub fn set_peer_volume(&self, node_id: &str, volume: f32) {
@@ -302,7 +311,7 @@ impl AudioMixer {
 
         let peer = match peer {
             Some(p) => p,
-            None => self.add_or_update_peer(&packet.sender_id, 1.0),
+            None => self.add_or_update_peer(&packet.sender_id, 1.0)?,
         };
 
         peer.handle_packet(packet.seq, &packet.opus_data)
@@ -395,8 +404,8 @@ mod tests {
     #[test]
     fn test_mixer_output_and_soft_clipping() {
         let mixer = AudioMixer::new();
-        let peer_a = mixer.add_or_update_peer("peer_a", 1.0);
-        let peer_b = mixer.add_or_update_peer("peer_b", 1.5);
+        let peer_a = mixer.add_or_update_peer("peer_a", 1.0).unwrap();
+        let peer_b = mixer.add_or_update_peer("peer_b", 1.5).unwrap();
 
         let mut encoder = AudioEncoder::new().unwrap();
 
@@ -446,7 +455,7 @@ mod tests {
     #[test]
     fn test_deafened_produces_silence() {
         let mixer = AudioMixer::new();
-        let peer = mixer.add_or_update_peer("peer_deaf", 1.0);
+        let peer = mixer.add_or_update_peer("peer_deaf", 1.0).unwrap();
         let mut encoder = AudioEncoder::new().unwrap();
         let test_pcm = [0.5f32; OPUS_FRAME_SAMPLES];
         let opus_data = encoder.encode(&test_pcm).unwrap();

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-from-sync-qr"
+description = "Enables the import_from_sync_qr command without any pre-configured scope."
+commands.allow = ["import_from_sync_qr"]
+
+[[permission]]
+identifier = "deny-import-from-sync-qr"
+description = "Denies the import_from_sync_qr command without any pre-configured scope."
+commands.deny = ["import_from_sync_qr"]

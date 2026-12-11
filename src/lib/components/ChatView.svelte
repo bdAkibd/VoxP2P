@@ -1,7 +1,9 @@
 <script lang="ts">
   import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import type { Message, UserProfile, TransferProgressPayload, Contact, ContextMenuItem } from "../types";
   import { api } from "../api";
+  import { parseMarkdown } from "../markdown";
   import { t } from "../i18n";
   import { detectThemeInText, applyTheme, type ThemeConfig } from "../theme";
   import Avatar from "./Avatar.svelte";
@@ -9,6 +11,7 @@
 
   let {
     activeChatId,
+    roomName,
     profile,
     contacts = [],
     messages,
@@ -18,6 +21,7 @@
     onDirectCall,
   }: {
     activeChatId: string;
+    roomName?: string;
     profile: UserProfile | null;
     contacts?: Contact[];
     messages: Message[];
@@ -401,29 +405,13 @@
     }
   }
 
-  function renderMarkdown(raw: string): string {
-    if (!raw) return "";
-    let escaped = raw
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-
-    // Code blocks
-    escaped = escaped.replace(/```([\s\S]*?)```/g, "<pre><code>$1</code></pre>");
-    // Inline code
-    escaped = escaped.replace(/`([^`]+)`/g, "<code>$1</code>");
-    // Bold
-    escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    // Italic
-    escaped = escaped.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-    // Links
-    escaped = escaped.replace(
-      /(https?:\/\/[^\s]+)/g,
-      '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'
-    );
-    // Line breaks
-    escaped = escaped.replace(/\n/g, "<br/>");
-    return escaped;
+  async function openExternalLink(e: MouseEvent, href: string) {
+    e.preventDefault();
+    try {
+      await openUrl(href);
+    } catch (err) {
+      console.error("Failed to open link:", err);
+    }
   }
 
   function isImageAttachment(name?: string | null): boolean {
@@ -572,8 +560,8 @@
     <div class="chat-title-row">
       <span class="chat-hash-icon">💬</span>
       <span class="chat-title">
-        {activeChatId.startsWith("room_") || activeChatId.length < 32
-          ? t("chat.roomPrefix", { name: activeChatId })
+        {roomName || activeChatId.startsWith("room_") || activeChatId.length < 32
+          ? t("chat.roomPrefix", { name: roomName || activeChatId })
           : t("chat.directPrefix", { id: `${activeChatId.slice(0, 10)}...${activeChatId.slice(-6)}` })}
       </span>
     </div>
@@ -669,8 +657,9 @@
               </div>
             {:else if msg.content}
               <div class="message-text">
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html renderMarkdown(msg.content)}
+                {#each parseMarkdown(msg.content) as seg}
+                  {#if seg.t === "text"}{seg.v}{:else if seg.t === "br"}<br />{:else if seg.t === "code"}<code>{seg.v}</code>{:else if seg.t === "pre"}<pre><code>{seg.v}</code></pre>{:else if seg.t === "b"}<strong>{seg.v}</strong>{:else if seg.t === "i"}<em>{seg.v}</em>{:else if seg.t === "a"}<a href={seg.href} rel="noopener noreferrer" onclick={(e) => openExternalLink(e, seg.href)}>{seg.v}</a>{/if}
+                {/each}
                 {#if msg.is_edited}
                   <span class="edited-badge" title={t("chat.editedTooltip")}>{t("chat.edited")}</span>
                 {/if}

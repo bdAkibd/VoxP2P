@@ -20,17 +20,24 @@ import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
+import androidx.annotation.Keep
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+@Keep
 class MainActivity : TauriActivity() {
     companion object {
         private const val REQ_STARTUP_PERMISSIONS = 1001
         private const val REQ_AUDIO_PERMISSION = 1002
         private const val REQ_CAMERA_PERMISSION = 1003
         private const val PERMISSION_WAIT_TIMEOUT_SECS = 60L
+        @Volatile private var activeActivity: WeakReference<MainActivity>? = null
+
+        @JvmStatic
+        fun getActiveActivity(): MainActivity? = activeActivity?.get()
     }
 
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -39,6 +46,7 @@ class MainActivity : TauriActivity() {
     private var cameraPermissionLatch: CountDownLatch? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        activeActivity = WeakReference(this)
         try {
             setTheme(androidx.appcompat.R.style.Theme_AppCompat_DayNight_NoActionBar)
         } catch (e: Exception) {
@@ -59,6 +67,13 @@ class MainActivity : TauriActivity() {
     override fun onPause() {
         releaseMulticastLock()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (activeActivity?.get() === this) {
+            activeActivity = null
+        }
+        super.onDestroy()
     }
 
     fun startCallService(title: String, text: String) {

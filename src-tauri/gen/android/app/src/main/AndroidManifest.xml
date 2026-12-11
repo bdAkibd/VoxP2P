@@ -25,7 +25,9 @@
         android:label="VoxP2P"
         android:icon="@mipmap/ic_launcher"
         android:theme="@style/Theme.VoxP2P"
-        android:usesCleartextTraffic="false">
+        android:usesCleartextTraffic="false"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
         <activity
             android:name=".MainActivity"
             android:exported="true"

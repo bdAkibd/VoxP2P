@@ -129,37 +129,68 @@ export function exportThemeToJson(theme: ThemeConfig): string {
   );
 }
 
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const MAX_THEME_NAME_LENGTH = 64;
+
+function safeColor(value: unknown, fallback: string): string | null {
+  if (value === undefined || value === null || value === "") return fallback;
+  return typeof value === "string" && HEX_COLOR_RE.test(value) ? value : null;
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Parses and validates a theme. Every color must be a hex literal, numeric fields are clamped,
+ * and the name is trimmed. Any invalid required color rejects the whole theme.
+ */
 export function importThemeFromJson(jsonStr: string): ThemeConfig | null {
   try {
     const parsed = JSON.parse(jsonStr);
     if (!parsed || typeof parsed !== "object") return null;
 
-    // Validate key fields
+    const bgPrimary = safeColor(parsed.bgPrimary, "");
+    const bgSecondary = safeColor(parsed.bgSecondary, "");
+    const textPrimary = safeColor(parsed.textPrimary, "");
+    const accentPrimary = safeColor(parsed.accentPrimary, "");
+    if (!bgPrimary || !bgSecondary || !textPrimary || !accentPrimary) return null;
+
+    const bgTertiary = safeColor(parsed.bgTertiary, bgSecondary);
+    const surfaceCard = safeColor(parsed.surfaceCard, bgSecondary);
+    const borderColor = safeColor(parsed.borderColor, "#333333");
+    const textMuted = safeColor(parsed.textMuted, "#888888");
+    const accentHover = safeColor(parsed.accentHover, accentPrimary);
+    const voiceSpeakingRing = safeColor(parsed.voiceSpeakingRing, "#10b981");
+    const dangerColor = safeColor(parsed.dangerColor, "#ef4444");
+    const onlineStatusColor = safeColor(parsed.onlineStatusColor, "#10b981");
     if (
-      typeof parsed.bgPrimary !== "string" ||
-      typeof parsed.bgSecondary !== "string" ||
-      typeof parsed.textPrimary !== "string" ||
-      typeof parsed.accentPrimary !== "string"
+      !bgTertiary || !surfaceCard || !borderColor || !textMuted || !accentHover ||
+      !voiceSpeakingRing || !dangerColor || !onlineStatusColor
     ) {
       return null;
     }
 
+    const rawName = typeof parsed.name === "string" ? parsed.name.trim() : "";
+    const name = (rawName || "Imported Theme").slice(0, MAX_THEME_NAME_LENGTH);
+
     return {
-      name: parsed.name || "Imported Theme",
-      bgPrimary: parsed.bgPrimary,
-      bgSecondary: parsed.bgSecondary,
-      bgTertiary: parsed.bgTertiary || parsed.bgSecondary,
-      surfaceCard: parsed.surfaceCard || parsed.bgSecondary,
-      borderColor: parsed.borderColor || "#333333",
-      borderWidth: typeof parsed.borderWidth === "number" ? parsed.borderWidth : 1,
-      borderRadius: typeof parsed.borderRadius === "number" ? parsed.borderRadius : 8,
-      textPrimary: parsed.textPrimary,
-      textMuted: parsed.textMuted || "#888888",
-      accentPrimary: parsed.accentPrimary,
-      accentHover: parsed.accentHover || parsed.accentPrimary,
-      voiceSpeakingRing: parsed.voiceSpeakingRing || "#10b981",
-      dangerColor: parsed.dangerColor || "#ef4444",
-      onlineStatusColor: parsed.onlineStatusColor || "#10b981",
+      name,
+      bgPrimary,
+      bgSecondary,
+      bgTertiary,
+      surfaceCard,
+      borderColor,
+      borderWidth: clampNumber(parsed.borderWidth, 0, 8, 1),
+      borderRadius: clampNumber(parsed.borderRadius, 0, 32, 8),
+      textPrimary,
+      textMuted,
+      accentPrimary,
+      accentHover,
+      voiceSpeakingRing,
+      dangerColor,
+      onlineStatusColor,
     };
   } catch {
     return null;

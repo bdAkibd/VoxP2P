@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-dm-contact-requests"
+description = "Enables the get_dm_contact_requests command without any pre-configured scope."
+commands.allow = ["get_dm_contact_requests"]
+
+[[permission]]
+identifier = "deny-get-dm-contact-requests"
+description = "Denies the get_dm_contact_requests command without any pre-configured scope."
+commands.deny = ["get_dm_contact_requests"]

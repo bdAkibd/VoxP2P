@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-device-sync-host"
+description = "Enables the stop_device_sync_host command without any pre-configured scope."
+commands.allow = ["stop_device_sync_host"]
+
+[[permission]]
+identifier = "deny-stop-device-sync-host"
+description = "Denies the stop_device_sync_host command without any pre-configured scope."
+commands.deny = ["stop_device_sync_host"]

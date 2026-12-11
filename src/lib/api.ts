@@ -253,16 +253,32 @@ export const api = {
     return await invoke<DeviceSyncTicket>("sync_devices");
   },
 
-  async importSyncTicket(ticket: string): Promise<ImportSyncResult> {
-    return await invoke<ImportSyncResult>("import_sync_ticket", { ticket });
+  async importSyncTicket(ticket: string, confirmed: boolean): Promise<ImportSyncResult> {
+    return await invoke<ImportSyncResult>("import_sync_ticket", { ticket, confirmed });
   },
 
   async startDeviceSyncHost(): Promise<DeviceSyncTicketPayload> {
     return await invoke<DeviceSyncTicketPayload>("start_device_sync_host");
   },
 
-  async importFromSyncQr(qrString: string): Promise<DeviceSyncImportResult> {
-    return await invoke<DeviceSyncImportResult>("import_from_sync_qr", { qrString });
+  stopDeviceSyncHost(ticket: string): Promise<void> {
+    return invoke("stop_device_sync_host", { ticket });
+  },
+
+  async importFromSyncQr(qrString: string, confirmed: boolean): Promise<DeviceSyncImportResult> {
+    return await invoke<DeviceSyncImportResult>("import_from_sync_qr", { qrString, confirmed });
+  },
+
+  getDmContactRequests(): Promise<string[]> {
+    return invoke("get_dm_contact_requests");
+  },
+
+  dismissDmContactRequest(nodeId: string): Promise<void> {
+    return invoke("dismiss_dm_contact_request", { nodeId });
+  },
+
+  onDmContactRequestsUpdated(callback: () => void): Promise<UnlistenFn> {
+    return listen("dm-contact-requests://updated", callback);
   },
 
   async deleteContact(nodeId: string): Promise<void> {

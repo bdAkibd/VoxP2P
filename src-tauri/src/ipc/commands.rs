@@ -90,8 +90,30 @@ pub async fn get_avatar(
 pub async fn add_contact(
     node_id: String,
     node_manager: State<'_, NodeManager>,
+    app: tauri::AppHandle,
 ) -> Result<Contact, String> {
-    node_manager.add_contact(node_id).await
+    let contact = node_manager.add_contact(node_id).await?;
+    use tauri::Emitter;
+    let _ = app.emit("dm-contact-requests://updated", ());
+    let _ = app.emit("contacts://updated", ());
+    Ok(contact)
+}
+
+#[tauri::command]
+pub fn get_dm_contact_requests(db: State<'_, Database>) -> Result<Vec<String>, String> {
+    db.get_dm_contact_requests().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn dismiss_dm_contact_request(
+    node_id: String,
+    db: State<'_, Database>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    db.dismiss_dm_contact_request(&node_id).map_err(|error| error.to_string())?;
+    use tauri::Emitter;
+    let _ = app.emit("dm-contact-requests://updated", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -333,80 +355,33 @@ pub async fn start_direct_call(
     recipient_node_id: String,
     room_manager: State<'_, RoomManager>,
     ft_manager: State<'_, Arc<FileTransferManager>>,
-    node_manager: State<'_, NodeManager>,
     db: State<'_, Database>,
 ) -> Result<RoomState, String> {
-    let local_id = node_manager.get_node_id().await;
-    let (first, second) = if local_id < recipient_node_id {
-        (&local_id, &recipient_node_id)
-    } else {
-        (&recipient_node_id, &local_id)
+    let recipient = iroh::PublicKey::from_str(&recipient_node_id)
+        .map_err(|_| "Invalid recipient node ID".to_string())?;
+    let recipient_node_id = recipient.to_string();
+    let session = room_manager.create_direct_call(recipient).await?;
+    let state = session.state.read().await.clone();
+    let ticket = state.ticket.clone().ok_or_else(|| "Call invitation is unavailable".to_string())?;
+    let ring = crate::network::file_transfer::DmPayload::DirectCallRing {
+        caller_id: session.local_node_id.clone(),
+        room_ticket: ticket.clone(),
     };
-    let short1 = if first.len() >= 8 { &first[..8] } else { first };
-    let short2 = if second.len() >= 8 { &second[..8] } else { second };
-    let call_room_name = format!("call_{}_{}", short1, short2);
-
-    let session = room_manager.create_or_join_room(&call_room_name, None).await;
-
-    // Pre-populate recipient peer card immediately
-    let recipient_contact = db.get_contact(&recipient_node_id).ok().flatten();
-    let recipient_nick = recipient_contact
-        .as_ref()
-        .map(|c| c.nickname.clone())
-        .unwrap_or_else(|| {
-            let s = if recipient_node_id.len() >= 4 {
-                &recipient_node_id[..4]
-            } else {
-                &recipient_node_id
-            };
-            format!("Contact_{}", s)
-        });
-    let recipient_avatar = recipient_contact.and_then(|c| c.avatar_path);
-
-    let now_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    let updated_st = {
-        let mut st = session.state.write().await;
-        st.add_or_update_peer(crate::network::room::PeerInfo {
-            node_id: recipient_node_id.clone(),
-            nickname: recipient_nick,
-            avatar_hash: recipient_avatar,
-            join_timestamp: now_ts + 1,
-            is_host: false,
-            is_muted: false,
-            is_deafened: false,
-        });
-        st.clone()
-    };
-
-    if let Some(ref cb) = session.peers_updated_cb {
-        cb(&updated_st);
-    }
-
-    // Connect audio in background
-    let rm = room_manager.inner().clone();
-    let r_id = recipient_node_id.clone();
+    let ft_manager = ft_manager.inner().clone();
+    let manager = room_manager.inner().clone();
+    let approved = db.dm_contact_accepted(&recipient_node_id).unwrap_or(false);
     tokio::spawn(async move {
-        rm.connect_peer_audio(&r_id).await;
+        if !manager.get_current_room().await.is_some_and(|room| Arc::ptr_eq(&room, &session)) {
+            return;
+        }
+        if let Err(err) = ft_manager.send_direct_call_ring(&recipient_node_id, ring).await {
+            eprintln!("[Call] Could not ring {recipient_node_id}: {err}");
+            if approved && manager.get_current_room().await.is_some_and(|room| Arc::ptr_eq(&room, &session)) {
+                let invite = format!("📞 Incoming 1-on-1 Call: {ticket}");
+                let _ = ft_manager.send_direct_message(&recipient_node_id, &invite, None, None).await;
+            }
+        }
     });
-
-    // If ticket was generated, send DirectCallRing over DM_ALPN to contact
-    if let Some(ref ticket) = updated_st.ticket {
-        let ring = crate::network::file_transfer::DmPayload::DirectCallRing {
-            caller_id: local_id.clone(),
-            room_ticket: ticket.clone(),
-        };
-        let _ = ft_manager.send_direct_call_ring(&recipient_node_id, ring).await;
-
-        // Also queue DM chat invite message for offline/fallback access
-        let invite_msg = format!("📞 Incoming 1-on-1 Call: {}", ticket);
-        let _ = ft_manager
-            .send_direct_message(&recipient_node_id, &invite_msg, None, None)
-            .await;
-    }
 
     crate::network::mobile_service::set_foreground_call_service(
         true,
@@ -414,7 +389,7 @@ pub async fn start_direct_call(
         "Активный защищенный звонок",
     );
 
-    Ok(updated_st)
+    Ok(state)
 }
 
 #[tauri::command]
@@ -425,7 +400,7 @@ pub async fn join_room(
 ) -> Result<RoomState, String> {
     let session = room_manager
         .create_or_join_room(&room_id, host_id.as_deref())
-        .await;
+        .await?;
     let st = session.state.read().await;
 
     crate::network::mobile_service::set_foreground_call_service(
@@ -610,6 +585,13 @@ pub async fn edit_message(
         .get_message(&message_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Message not found".to_string())?;
+    if msg.sender_id != room_manager.get_local_node_id().await {
+        return Err("Only the author can edit this message".to_string());
+    }
+    let active_room = room_manager.get_current_room().await.filter(|room| room.room_id == msg.chat_id);
+    if active_room.is_some() {
+        crate::network::room::validate_room_message(&new_content, None)?;
+    }
 
     db.edit_message(&message_id, &new_content)
         .map_err(|e| e.to_string())?;
@@ -624,16 +606,8 @@ pub async fn edit_message(
     );
 
     // If chat_id matches active room, broadcast gossip
-    let current_room_opt = room_manager.get_current_room().await;
-    if let Some(room) = current_room_opt {
-        if room.room_id == msg.chat_id {
-            let gossip_msg = RoomGossipMessage::MessageEdited {
-                message_id,
-                new_content,
-            };
-            let _ = room.broadcast_gossip(gossip_msg).await;
-            return Ok(());
-        }
+    if let Some(room) = active_room {
+        return room.broadcast_gossip(RoomGossipMessage::MessageEdited { message_id, new_content }).await;
     }
 
     // Otherwise send DmPayload::MessageEdited over DM_ALPN
@@ -662,6 +636,13 @@ pub async fn delete_message(
 ) -> Result<(), String> {
     let for_everyone = for_everyone.unwrap_or(false);
     let msg_opt = db.get_message(&message_id).map_err(|e| e.to_string())?;
+    if for_everyone {
+        if let Some(msg) = &msg_opt {
+            if msg.sender_id != room_manager.get_local_node_id().await {
+                return Err("Only the author can delete this message for everyone".to_string());
+            }
+        }
+    }
 
     db.delete_message(&message_id).map_err(|e| e.to_string())?;
 
@@ -678,11 +659,7 @@ pub async fn delete_message(
             let current_room_opt = room_manager.get_current_room().await;
             if let Some(room) = current_room_opt {
                 if room.room_id == msg.chat_id {
-                    let gossip_msg = RoomGossipMessage::MessageDeleted {
-                        message_id,
-                    };
-                    let _ = room.broadcast_gossip(gossip_msg).await;
-                    return Ok(());
+                    return room.broadcast_gossip(RoomGossipMessage::MessageDeleted { message_id }).await;
                 }
             }
 
@@ -744,6 +721,9 @@ pub async fn set_app_setting(
     node_manager: State<'_, NodeManager>,
     audio_manager: State<'_, Arc<AudioManager>>,
 ) -> Result<(), String> {
+    if key == "dm_contacts_only" && !matches!(value.as_str(), "true" | "false") {
+        return Err("Invalid contacts-only setting".to_string());
+    }
     db.set_setting(&key, &value).map_err(|e| e.to_string())?;
 
     match key.as_str() {
@@ -837,8 +817,12 @@ pub async fn sync_devices(
 #[tauri::command]
 pub async fn import_sync_ticket(
     ticket: String,
+    confirmed: bool,
     ft_manager: State<'_, Arc<FileTransferManager>>,
 ) -> Result<ImportSyncResult, String> {
+    if !confirmed {
+        return Err("Confirm the history import first".to_string());
+    }
     ft_manager.import_sync_ticket(&ticket).await
 }
 
@@ -850,11 +834,26 @@ pub async fn start_device_sync_host(
 }
 
 #[tauri::command]
+pub async fn stop_device_sync_host(
+    ticket: String,
+    sync_manager: State<'_, DeviceSyncManager>,
+) -> Result<(), String> {
+    sync_manager.stop_device_sync_host(&ticket).await
+}
+
+#[tauri::command]
 pub async fn import_from_sync_qr(
     qr_string: String,
+    confirmed: bool,
     sync_manager: State<'_, DeviceSyncManager>,
+    room_manager: State<'_, RoomManager>,
 ) -> Result<DeviceSyncImportResult, String> {
-    sync_manager.import_from_sync_qr(&qr_string).await
+    if !confirmed {
+        return Err("Confirm the account import first".to_string());
+    }
+    let result = sync_manager.import_from_sync_qr(&qr_string).await;
+    room_manager.leave_room_if_identity_changed().await;
+    result
 }
 
 #[tauri::command]

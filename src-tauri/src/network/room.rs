@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{broadcast, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
@@ -20,25 +20,85 @@ use crate::network::node::{NodeAddr, NodeManager};
 use crate::storage::db::Database;
 use crate::storage::models::{Contact, Message};
 
-pub const AUDIO_ALPN: &[u8] = b"/p2pchat/audio/1";
+pub const AUDIO_ALPN: &[u8] = b"/p2pchat/audio/2";
+const AUDIO_WIRE_VERSION: u8 = 2;
+const MAX_OPUS_PACKET_BYTES: usize = 1275;
+const AUDIO_FIXED_HEADER_BYTES: usize = 2 + 32 + 4;
+const MAX_AUDIO_DATAGRAM_BYTES: usize = AUDIO_FIXED_HEADER_BYTES + 32 + MAX_OPUS_PACKET_BYTES;
+const MAX_AUDIO_PACKETS_PER_SECOND: u16 = 100;
+const HOST_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+const PRESENCE_INTERVAL: Duration = Duration::from_secs(2);
+const PRESENCE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEPARTURE_RETENTION: Duration = Duration::from_millis(2 * GOSSIP_CLOCK_SKEW_MS);
+static LAST_JOIN_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
 // 0. Room Ticket (Compound Bootstrap Structure)
 // ============================================================================
 
-/// Compound Room Ticket containing gossip topic ID and bootstrap nodes for NAT discovery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+enum RoomTopic {
+    Lobby,
+    Private { secret: [u8; 32] },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct DirectCall {
+    caller: PublicKey,
+    recipient: PublicKey,
+}
+
+/// Invitation carrying the private topic secret and bootstrap addresses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoomTicket {
-    pub topic_id: [u8; 32],
+    topic: RoomTopic,
+    name: String,
+    direct_call: Option<DirectCall>,
     pub bootstrap_nodes: Vec<NodeAddr>,
 }
 
 impl RoomTicket {
-    pub fn new(topic_id: [u8; 32], bootstrap_nodes: Vec<NodeAddr>) -> Self {
+    fn new(name: &str, direct_call: Option<DirectCall>) -> Self {
+        let topic = if name == "lobby" && direct_call.is_none() {
+            RoomTopic::Lobby
+        } else {
+            RoomTopic::Private { secret: SecretKey::generate().to_bytes() }
+        };
         Self {
-            topic_id,
-            bootstrap_nodes,
+            topic,
+            name: name.to_string(),
+            direct_call,
+            bootstrap_nodes: Vec::new(),
         }
+    }
+
+    fn topic_id(&self) -> [u8; 32] {
+        match &self.topic {
+            RoomTopic::Lobby => default_gossip_topic("lobby"),
+            RoomTopic::Private { secret } => {
+                blake3::derive_key("VoxP2P private room gossip topic v1", secret)
+            }
+        }
+    }
+
+    fn room_id(&self) -> String {
+        match &self.topic {
+            RoomTopic::Lobby => "lobby".to_string(),
+            RoomTopic::Private { .. } => {
+                let prefix = if self.direct_call.is_some() { "call" } else { "room" };
+                format!("{prefix}_{}", data_encoding::HEXLOWER.encode(&self.topic_id()[..16]))
+            }
+        }
+    }
+
+    pub(crate) fn matches_direct_call(&self, caller: &str, recipient: &str) -> bool {
+        matches!(&self.topic, RoomTopic::Private { .. })
+            && self.direct_call.as_ref().is_some_and(|call| {
+                call.caller != call.recipient
+                    && call.caller.to_string() == caller
+                    && call.recipient.to_string() == recipient
+                    && self.bootstrap_nodes.first().is_some_and(|addr| addr.id == call.caller)
+            })
     }
 
     pub fn to_ticket_string(&self) -> Result<String, String> {
@@ -77,7 +137,7 @@ impl RoomTicket {
             return Ok(ticket);
         }
 
-        Err(format!("Invalid room ticket format: {}", s))
+        Err("Invalid room invitation ticket".to_string())
     }
 }
 
@@ -144,17 +204,25 @@ pub enum RoomGossipMessage {
         nickname: String,
         avatar_hash: Option<String>,
         join_timestamp: u64,
+        #[serde(default)]
+        is_muted: bool,
+        #[serde(default)]
+        is_deafened: bool,
+    },
+    PeerLeft {
+        join_timestamp: u64,
+        next_host_id: Option<PublicKey>,
     },
     Heartbeat {
         host_id: String,
         timestamp: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         peer_list: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         peers: Vec<PeerInfo>,
     },
     TransferHost {
         new_host_id: String,
-        signature: Vec<u8>,
     },
     PeerStateUpdate {
         node_id: String,
@@ -199,12 +267,152 @@ impl RoomGossipMessage {
     }
 }
 
+const GOSSIP_SIGNING_DOMAIN: &[u8] = b"voxp2p/room-gossip/v2";
+const GOSSIP_CLOCK_SKEW_MS: u64 = 60_000;
+const MAX_GOSSIP_NONCES: usize = 32_768;
+const MAX_ROOM_PEERS: usize = 64;
+const MAX_ROOM_CONTENT_BYTES: usize = 16 * 1024;
+const MAX_ATTACHMENT_NAME_BYTES: usize = 255;
+pub const MAX_GOSSIP_ENVELOPE_BYTES: usize = 64 * 1024;
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) fn validate_room_message(content: &str, attachment_name: Option<&str>) -> Result<(), String> {
+    if content.len() > MAX_ROOM_CONTENT_BYTES {
+        return Err("room message content is too large".to_string());
+    }
+    if attachment_name.is_some_and(|name| name.len() > MAX_ATTACHMENT_NAME_BYTES) {
+        return Err("room attachment name is too large".to_string());
+    }
+    Ok(())
+}
+
+/// Topic for rooms that are not joined by ticket. Both sides derive the same value from the name.
+pub fn default_gossip_topic(room_id: &str) -> [u8; 32] {
+    *iroh_blobs::Hash::new(room_id.as_bytes()).as_bytes()
+}
+
+/// The topic is shared by both sides of a call even when their display room IDs differ.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignedGossipEnvelope {
+    from: String,
+    timestamp: u64,
+    nonce: [u8; 16],
+    payload: String,
+    sig: String,
+}
+
+fn gossip_signing_input(
+    topic: &[u8; 32],
+    timestamp: u64,
+    nonce: &[u8; 16],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut input = Vec::with_capacity(GOSSIP_SIGNING_DOMAIN.len() + 56 + payload.len());
+    input.extend_from_slice(GOSSIP_SIGNING_DOMAIN);
+    input.extend_from_slice(topic);
+    input.extend_from_slice(&timestamp.to_be_bytes());
+    input.extend_from_slice(nonce);
+    input.extend_from_slice(payload);
+    input
+}
+
+#[derive(Default)]
+struct GossipReplayCache {
+    expirations: HashMap<(PublicKey, [u8; 16]), u64>,
+    last_cleanup: u64,
+}
+
+impl GossipReplayCache {
+    fn admit(&mut self, from: PublicKey, timestamp: u64, nonce: [u8; 16], now: u64) -> Result<(), String> {
+        if now.abs_diff(timestamp) > GOSSIP_CLOCK_SKEW_MS {
+            return Err("gossip timestamp is outside the freshness window".to_string());
+        }
+        if now.abs_diff(self.last_cleanup) >= 1_000 {
+            self.expirations.retain(|_, expiry| *expiry >= now);
+            self.last_cleanup = now;
+        }
+        if self.expirations.contains_key(&(from, nonce)) {
+            return Err("replayed gossip message".to_string());
+        }
+        if self.expirations.len() >= MAX_GOSSIP_NONCES {
+            return Err("gossip replay cache is full".to_string());
+        }
+        self.expirations
+            .insert((from, nonce), timestamp.saturating_add(GOSSIP_CLOCK_SKEW_MS));
+        Ok(())
+    }
+}
+
+/// Signs a room gossip message with the local node key and serializes the envelope.
+pub fn seal_gossip(
+    secret_key: &SecretKey,
+    topic: &[u8; 32],
+    msg: &RoomGossipMessage,
+) -> Result<Bytes, String> {
+    let payload = msg.to_bytes().map_err(|e| e.to_string())?;
+    let timestamp = unix_millis();
+    let mut nonce = [0; 16];
+    nonce.copy_from_slice(&SecretKey::generate().to_bytes()[..16]);
+    let sig = secret_key.sign(&gossip_signing_input(topic, timestamp, &nonce, &payload));
+    let envelope = SignedGossipEnvelope {
+        from: secret_key.public().to_string(),
+        timestamp,
+        nonce,
+        payload: base64::engine::general_purpose::STANDARD.encode(&payload),
+        sig: base64::engine::general_purpose::STANDARD.encode(sig.to_bytes()),
+    };
+    let bytes = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_GOSSIP_ENVELOPE_BYTES {
+        return Err(format!("gossip message too large: {} bytes", bytes.len()));
+    }
+    Ok(Bytes::from(bytes))
+}
+
+/// Verifies a signed room gossip envelope and returns the authenticated sender together with the message.
+fn open_gossip(
+    topic: &[u8; 32],
+    raw: &[u8],
+    now: u64,
+    replay: &mut GossipReplayCache,
+) -> Result<(PublicKey, RoomGossipMessage, u64), String> {
+    if raw.len() > MAX_GOSSIP_ENVELOPE_BYTES {
+        return Err("gossip envelope exceeds size limit".to_string());
+    }
+    let envelope: SignedGossipEnvelope =
+        serde_json::from_slice(raw).map_err(|e| format!("malformed gossip envelope: {e}"))?;
+    let from = PublicKey::from_str(&envelope.from)
+        .map_err(|e| format!("invalid gossip sender key: {e}"))?;
+    let payload = base64::engine::general_purpose::STANDARD
+        .decode(&envelope.payload)
+        .map_err(|e| format!("invalid gossip payload encoding: {e}"))?;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&envelope.sig)
+        .map_err(|e| format!("invalid gossip signature encoding: {e}"))?;
+    let sig = Signature::try_from(sig_bytes.as_slice())
+        .map_err(|_| "invalid gossip signature format".to_string())?;
+    if now.abs_diff(envelope.timestamp) > GOSSIP_CLOCK_SKEW_MS {
+        return Err("gossip timestamp is outside the freshness window".to_string());
+    }
+    from.verify(&gossip_signing_input(topic, envelope.timestamp, &envelope.nonce, &payload), &sig)
+        .map_err(|e| format!("gossip signature verification failed: {e}"))?;
+    let msg = RoomGossipMessage::from_bytes(&payload)
+        .map_err(|e| format!("malformed gossip payload: {e}"))?;
+    replay.admit(from, envelope.timestamp, envelope.nonce, now)?;
+    Ok((from, msg, envelope.timestamp))
+}
+
 // ============================================================================
 // 2. Audio Datagram Packets & Symmetric NAT Relay Envelopes
 // ============================================================================
 
 /// Audio frame traveling via QUIC Unreliable Datagrams.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPacket {
     pub sender_id: String,
     pub seq: u64,
@@ -220,41 +428,91 @@ impl AudioPacket {
         }
     }
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(self)
-    }
+}
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(bytes)
+/// A relay request carries its destination. The host replaces it with the authenticated origin
+/// when forwarding. Only the current host can send forwarded frames to another member.
+#[derive(Clone, Copy)]
+enum AudioRoute {
+    Direct,
+    RelayRequest(PublicKey),
+    Forwarded(PublicKey),
+}
+
+struct AudioRateLimit {
+    window_start: Instant,
+    counts: HashMap<(PublicKey, Option<PublicKey>), u16>,
+}
+
+impl AudioRateLimit {
+    fn admit(&mut self, now: Instant, origin: PublicKey, target: Option<PublicKey>) -> bool {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.counts.clear();
+        }
+        let count = self.counts.entry((origin, target)).or_default();
+        if *count >= MAX_AUDIO_PACKETS_PER_SECOND {
+            return false;
+        }
+        *count += 1;
+        true
     }
 }
 
-/// Relay envelope for Symmetric NAT fallback.
-/// If Peer A cannot reach Peer B directly within 3 seconds, it sends this envelope to Room Host.
-/// Host immediately forwards `payload` via datagram to `target_id` without decoding it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RelayEnvelope {
-    pub target_id: String,
-    pub payload: Vec<u8>,
+fn encode_audio_datagram(
+    topic: &[u8; 32],
+    route: AudioRoute,
+    seq: u64,
+    opus: &[u8],
+) -> Result<Vec<u8>, String> {
+    if opus.is_empty() || opus.len() > MAX_OPUS_PACKET_BYTES {
+        return Err("invalid Opus packet size".to_string());
+    }
+    // The local counter is wider than the wire counter. Only the low bits are transmitted.
+    let (kind, key) = match route {
+        AudioRoute::Direct => (0, None),
+        AudioRoute::RelayRequest(target) => (1, Some(target)),
+        AudioRoute::Forwarded(origin) => (2, Some(origin)),
+    };
+    let mut bytes = Vec::with_capacity(AUDIO_FIXED_HEADER_BYTES + key.map_or(0, |_| 32) + opus.len());
+    bytes.extend_from_slice(&[AUDIO_WIRE_VERSION, kind]);
+    bytes.extend_from_slice(topic);
+    bytes.extend_from_slice(&(seq as u32).to_be_bytes());
+    if let Some(key) = key {
+        bytes.extend_from_slice(key.as_bytes());
+    }
+    bytes.extend_from_slice(opus);
+    Ok(bytes)
 }
 
-impl RelayEnvelope {
-    pub fn new(target_id: String, payload: Vec<u8>) -> Self {
-        Self { target_id, payload }
+fn decode_audio_datagram<'a>(
+    topic: &[u8; 32],
+    bytes: &'a [u8],
+) -> Result<(AudioRoute, u64, &'a [u8]), String> {
+    let invalid = || "invalid audio datagram".to_string();
+    if bytes.len() > MAX_AUDIO_DATAGRAM_BYTES {
+        return Err(invalid());
     }
-
-    pub fn wrap_audio(target_id: String, packet: &AudioPacket) -> Result<Self, serde_json::Error> {
-        let payload = packet.to_bytes()?;
-        Ok(Self { target_id, payload })
+    let (header, payload) = bytes.split_at_checked(AUDIO_FIXED_HEADER_BYTES).ok_or_else(invalid)?;
+    if header[0] != AUDIO_WIRE_VERSION || &header[2..34] != topic {
+        return Err(invalid());
     }
-
-    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(self)
+    let seq = u32::from_be_bytes(header[34..].try_into().map_err(|_| invalid())?) as u64;
+    let (route, opus) = match header[1] {
+        0 => (AudioRoute::Direct, payload),
+        1 | 2 => {
+            let (key_bytes, opus) = payload.split_at_checked(32).ok_or_else(invalid)?;
+            let key = PublicKey::from_bytes(key_bytes.try_into().map_err(|_| invalid())?)
+                .map_err(|_| invalid())?;
+            let route = if header[1] == 1 { AudioRoute::RelayRequest(key) } else { AudioRoute::Forwarded(key) };
+            (route, opus)
+        }
+        _ => return Err(invalid()),
+    };
+    if opus.is_empty() || opus.len() > MAX_OPUS_PACKET_BYTES {
+        return Err(invalid());
     }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(bytes)
-    }
+    Ok((route, seq, opus))
 }
 
 // ============================================================================
@@ -277,21 +535,39 @@ pub struct PeerInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoomState {
     pub room_id: String,
+    #[serde(default)]
+    pub room_name: String,
     pub host_node_id: String,
+    #[serde(skip)]
+    authoritative_host_id: String,
     /// Active peers deterministically ordered by (join_timestamp, node_id).
     pub peers: Vec<PeerInfo>,
+    #[serde(skip)]
+    presence: HashMap<String, PeerPresence>,
     pub heartbeat_timeout_ms: u64,
     #[serde(default)]
     pub ticket: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerPresence {
+    joined_at: u64,
+    last_seen: Instant,
+    last_announcement: u64,
+    inactive_since: Option<Instant>,
+    left: bool,
+}
+
 impl RoomState {
     pub fn new(room_id: String, host_node_id: String) -> Self {
         Self {
+            room_name: room_id.clone(),
             room_id,
+            authoritative_host_id: host_node_id.clone(),
             host_node_id,
             peers: Vec::new(),
-            heartbeat_timeout_ms: 2000,
+            presence: HashMap::new(),
+            heartbeat_timeout_ms: HOST_HEARTBEAT_TIMEOUT.as_millis() as u64,
             ticket: None,
         }
     }
@@ -327,11 +603,9 @@ impl RoomState {
         map
     }
 
-    /// Deterministic Host Migration:
-    /// Peers are sorted by (join_timestamp, node_id).
-    /// If the current host leaves or times out, the first eligible peer in order is promoted.
+    /// Picks the same replacement on peers with the same membership, regardless of join timing.
     pub fn compute_next_host(&self) -> Option<String> {
-        self.peers.first().map(|p| p.node_id.clone())
+        self.peers.iter().map(|peer| &peer.node_id).min().cloned()
     }
 
     pub fn set_host(&mut self, new_host_id: String) {
@@ -368,12 +642,12 @@ pub type PeerJoinedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct RoomSession {
     pub room_id: String,
+    pub gossip_topic: [u8; 32],
     pub local_node_id: String,
     pub secret_key: SecretKey,
     pub state: Arc<RwLock<RoomState>>,
     pub last_heartbeat_received: Arc<RwLock<Instant>>,
     pub has_received_heartbeat: Arc<AtomicBool>,
-    pub joined_at: Instant,
     pub last_heartbeat_sent: Arc<RwLock<Instant>>,
     pub broadcast_tx: broadcast::Sender<RoomGossipMessage>,
     pub forwarded_datagram_tx: broadcast::Sender<(String, Vec<u8>)>,
@@ -390,6 +664,11 @@ pub struct RoomSession {
     pub join_timestamp: u64,
     pub local_nickname: Arc<RwLock<String>>,
     pub local_avatar_hash: Arc<RwLock<Option<String>>>,
+    direct_call: OnceLock<DirectCall>,
+    playback: OnceLock<Arc<AudioManager>>,
+    closing: AtomicBool,
+    audio_rate_limit: Mutex<AudioRateLimit>,
+    gossip_neighbors: Arc<RwLock<Option<HashSet<PublicKey>>>>,
     cancel_tx: broadcast::Sender<()>,
     heartbeat_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     gossip_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -458,6 +737,38 @@ impl RoomSession {
         chat_edit_cb: Option<ChatMessageEditedCallback>,
         chat_delete_cb: Option<ChatMessageDeletedCallback>,
     ) -> Arc<Self> {
+        let gossip_topic = default_gossip_topic(&room_id);
+        Self::with_topic_and_callbacks(
+            gossip_topic,
+            room_id,
+            local_node_id,
+            secret_key,
+            initial_host_id,
+            db,
+            host_changed_cb,
+            chat_message_cb,
+            peers_updated_cb,
+            peer_joined_cb,
+            chat_edit_cb,
+            chat_delete_cb,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_topic_and_callbacks(
+        gossip_topic: [u8; 32],
+        room_id: String,
+        local_node_id: String,
+        secret_key: SecretKey,
+        initial_host_id: String,
+        db: Database,
+        host_changed_cb: Option<HostChangedCallback>,
+        chat_message_cb: Option<ChatMessageCallback>,
+        peers_updated_cb: Option<PeersUpdatedCallback>,
+        peer_joined_cb: Option<PeerJoinedCallback>,
+        chat_edit_cb: Option<ChatMessageEditedCallback>,
+        chat_delete_cb: Option<ChatMessageDeletedCallback>,
+    ) -> Arc<Self> {
         let (broadcast_tx, _) = broadcast::channel(256);
         let (forwarded_datagram_tx, _) = broadcast::channel(1024);
         let (cancel_tx, _) = broadcast::channel(1);
@@ -466,23 +777,25 @@ impl RoomSession {
         let state = Arc::new(RwLock::new(initial_state));
         let last_heartbeat_received = Arc::new(RwLock::new(Instant::now()));
         let has_received_heartbeat = Arc::new(AtomicBool::new(false));
-        let joined_at = Instant::now();
         let last_heartbeat_sent = Arc::new(RwLock::new(Instant::now()));
         let relay_targets = Arc::new(RwLock::new(HashSet::new()));
         let gossip_sender = Arc::new(Mutex::new(None));
-        let join_timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let now = unix_millis();
+        let previous = LAST_JOIN_TIMESTAMP
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some(now.max(last.saturating_add(1)))
+            })
+            .expect("join timestamp update always succeeds");
+        let join_timestamp = now.max(previous.saturating_add(1));
 
         let session = Arc::new(Self {
             room_id: room_id.clone(),
+            gossip_topic,
             local_node_id: local_node_id.clone(),
             secret_key,
             state: state.clone(),
             last_heartbeat_received: last_heartbeat_received.clone(),
             has_received_heartbeat: has_received_heartbeat.clone(),
-            joined_at,
             last_heartbeat_sent: last_heartbeat_sent.clone(),
             broadcast_tx: broadcast_tx.clone(),
             forwarded_datagram_tx,
@@ -499,6 +812,14 @@ impl RoomSession {
             join_timestamp,
             local_nickname: Arc::new(RwLock::new("Me".to_string())),
             local_avatar_hash: Arc::new(RwLock::new(None)),
+            direct_call: OnceLock::new(),
+            playback: OnceLock::new(),
+            closing: AtomicBool::new(false),
+            audio_rate_limit: Mutex::new(AudioRateLimit {
+                window_start: Instant::now(),
+                counts: HashMap::new(),
+            }),
+            gossip_neighbors: Arc::new(RwLock::new(None)),
             cancel_tx: cancel_tx.clone(),
             heartbeat_task: Mutex::new(None),
             gossip_task: Mutex::new(None),
@@ -507,17 +828,7 @@ impl RoomSession {
         // Spawn background heartbeat and host-migration task if within a tokio runtime
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let task = handle.spawn(Self::run_background_loop(
-                room_id,
-                local_node_id,
-                state,
-                last_heartbeat_received,
-                has_received_heartbeat,
-                joined_at,
-                last_heartbeat_sent,
-                broadcast_tx,
-                gossip_sender,
-                host_changed_cb,
-                peers_updated_cb,
+                Arc::downgrade(&session),
                 cancel_tx.subscribe(),
             ));
 
@@ -530,129 +841,135 @@ impl RoomSession {
         session
     }
 
-    /// Background loop for heartbeat broadcast and timeout migration.
-    /// - If self.node_id == current_host_id: broadcast Heartbeat every 700ms.
-    /// - If self.node_id != current_host_id and no Heartbeat received within 2000ms:
-    ///   remove dead host, deterministically select first peer in sorted list as new host,
-    ///   and emit Tauri events `room://host-changed` and `room://peers-updated`.
     async fn run_background_loop(
-        room_id: String,
-        local_node_id: String,
-        state: Arc<RwLock<RoomState>>,
-        last_heartbeat_received: Arc<RwLock<Instant>>,
-        has_received_heartbeat: Arc<AtomicBool>,
-        joined_at: Instant,
-        last_heartbeat_sent: Arc<RwLock<Instant>>,
-        broadcast_tx: broadcast::Sender<RoomGossipMessage>,
-        gossip_sender: Arc<Mutex<Option<GossipSender>>>,
-        host_changed_cb: Option<HostChangedCallback>,
-        peers_updated_cb: Option<PeersUpdatedCallback>,
+        session: std::sync::Weak<Self>,
         mut cancel_rx: broadcast::Receiver<()>,
     ) {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut last_announcement = Instant::now();
         loop {
             tokio::select! {
-                _ = cancel_rx.recv() => {
-                    break;
-                }
-                _ = interval.tick() => {
+                _ = cancel_rx.recv() => break,
+                _ = tick.tick() => {
+                    let Some(session) = session.upgrade() else { break };
                     let now = Instant::now();
-                    let (is_host, _current_host_id, peer_ids) = {
-                        let st = state.read().await;
-                        let is_h = st.host_node_id == local_node_id;
-                        let h_id = st.host_node_id.clone();
-                        let ids = st.peers.iter().map(|p| p.node_id.clone()).collect::<Vec<_>>();
-                        (is_h, h_id, ids)
-                    };
+                    if now.duration_since(last_announcement) >= PRESENCE_INTERVAL {
+                        session.announce_presence().await;
+                        last_announcement = now;
+                    }
 
+                    session.expire_presence(now).await;
+                    let is_host = session.state.read().await.is_host(&session.local_node_id);
                     if is_host {
-                        // Current Host broadcasts Heartbeat every 700ms
-                        let mut last_sent = last_heartbeat_sent.write().await;
-                        if now.duration_since(*last_sent) >= Duration::from_millis(700) {
-                            let timestamp = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-
-                            let peers_snapshot = {
-                                let st = state.read().await;
-                                st.peers.clone()
-                            };
-
+                        let mut last_sent = session.last_heartbeat_sent.write().await;
+                        if now.saturating_duration_since(*last_sent) >= Duration::from_millis(700) {
                             let heartbeat = RoomGossipMessage::Heartbeat {
-                                host_id: local_node_id.clone(),
-                                timestamp,
-                                peer_list: peer_ids,
-                                peers: peers_snapshot,
+                                host_id: session.local_node_id.clone(),
+                                timestamp: unix_millis(),
+                                peer_list: Vec::new(),
+                                peers: Vec::new(),
                             };
-                            let _ = broadcast_tx.send(heartbeat.clone());
-                            if let Some(ref sender) = *gossip_sender.lock().await {
-                                if let Ok(bytes) = heartbeat.to_bytes() {
-                                    let _ = sender.broadcast(Bytes::from(bytes)).await;
-                                }
-                            }
+                            let _ = session.broadcast_gossip(heartbeat).await;
                             *last_sent = now;
-                            *last_heartbeat_received.write().await = now;
-                        }
-                    } else {
-                        // Defer host-timeout migration until at least one Heartbeat is received
-                        // from the host or the initial 9s gossip-mesh join grace window elapses.
-                        let has_hb = has_received_heartbeat.load(Ordering::Acquire);
-                        let grace_elapsed = now.duration_since(joined_at) >= Duration::from_secs(9);
-                        if has_hb || grace_elapsed {
-                            // Non-host checks if current host has timed out (> 2000ms)
-                            let last_rx = *last_heartbeat_received.read().await;
-                            if now.duration_since(last_rx) >= Duration::from_millis(2000) {
-                                let mut st = state.write().await;
-                                let dead_host = st.host_node_id.clone();
-
-                                // Remove dead host from active peers
-                                st.remove_peer(&dead_host);
-
-                                // Deterministically select first peer in sorted active list
-                                if let Some(new_host_id) = st.compute_next_host() {
-                                    st.set_host(new_host_id.clone());
-                                    *last_heartbeat_received.write().await = now;
-                                    let st_clone = st.clone();
-                                    drop(st);
-
-                                    let payload = HostChangedPayload {
-                                        room_id: room_id.clone(),
-                                        old_host_id: dead_host,
-                                        new_host_id: new_host_id.clone(),
-                                    };
-                                    Self::emit_host_changed(&host_changed_cb, &payload);
-                                    Self::emit_peers_updated(&peers_updated_cb, &st_clone);
-
-                                    // If we were promoted to host, send immediate heartbeat
-                                    if new_host_id == local_node_id {
-                                        let timestamp = SystemTime::now()
-                                            .duration_since(UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_millis() as u64;
-                                        let updated_peers =
-                                            st_clone.peers.iter().map(|p| p.node_id.clone()).collect();
-                                        let heartbeat = RoomGossipMessage::Heartbeat {
-                                            host_id: local_node_id.clone(),
-                                            timestamp,
-                                            peer_list: updated_peers,
-                                            peers: st_clone.peers.clone(),
-                                        };
-                                        let _ = broadcast_tx.send(heartbeat.clone());
-                                        if let Some(ref sender) = *gossip_sender.lock().await {
-                                            if let Ok(bytes) = heartbeat.to_bytes() {
-                                                let _ = sender.broadcast(Bytes::from(bytes)).await;
-                                            }
-                                        }
-                                        *last_heartbeat_sent.write().await = now;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    async fn announce_presence(&self) {
+        let (is_muted, is_deafened) = self.playback.get()
+            .map(|audio| (audio.is_muted(), audio.is_deafened()))
+            .unwrap_or_default();
+        let msg = RoomGossipMessage::PeerJoined {
+            node_id: self.local_node_id.clone(),
+            nickname: self.local_nickname.read().await.clone(),
+            avatar_hash: self.local_avatar_hash.read().await.clone(),
+            join_timestamp: self.join_timestamp,
+            is_muted,
+            is_deafened,
+        };
+        let _ = self.broadcast_gossip(msg).await;
+    }
+
+    async fn expire_presence(&self, now: Instant) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let neighbors = self.gossip_neighbors.read().await;
+        let isolated = neighbors.as_ref().is_some_and(|peers| peers.is_empty());
+        let direct_call = self.direct_call.get().is_some();
+
+        let mut state = self.state.write().await;
+        let old_host = state.host_node_id.clone();
+        // An isolated guest keeps its group and its host. The host can still time
+        // out guests, including in a two-member room after its only link goes away.
+        if isolated && !direct_call && old_host != self.local_node_id {
+            return;
+        }
+        let host_expired = !isolated && !direct_call && old_host != self.local_node_id
+            && self.has_received_heartbeat.load(Ordering::Acquire)
+            && now.saturating_duration_since(*self.last_heartbeat_received.read().await)
+                >= HOST_HEARTBEAT_TIMEOUT;
+        let mut expired: HashSet<_> = state.presence.iter()
+            .filter(|(id, presence)| {
+                (direct_call || id.as_str() != old_host.as_str())
+                    && presence.inactive_since.is_none()
+                    && now.saturating_duration_since(presence.last_seen) >= PRESENCE_TIMEOUT
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if host_expired {
+            expired.insert(old_host.clone());
+        }
+        state.presence.retain(|_, presence| presence.inactive_since.is_none_or(|since| {
+            now.saturating_duration_since(since) < DEPARTURE_RETENTION
+        }));
+        if expired.is_empty() {
+            return;
+        }
+
+        let original_len = state.peers.len();
+        state.peers.retain(|peer| !expired.contains(&peer.node_id));
+        for id in &expired {
+            if let Some(presence) = state.presence.get_mut(id) {
+                presence.inactive_since = Some(now);
+            }
+        }
+        if host_expired {
+            let next_host = state.compute_next_host().unwrap_or_else(|| self.local_node_id.clone());
+            state.set_host(next_host);
+            self.has_received_heartbeat.store(false, Ordering::Release);
+            *self.last_heartbeat_received.write().await = now;
+        }
+        let changed = host_expired || original_len != state.peers.len();
+        drop(neighbors);
+        if changed {
+            self.peer_membership_changed(old_host, &state, &expired).await;
+        }
+    }
+
+    async fn peer_membership_changed(
+        &self,
+        old_host: String,
+        state: &RoomState,
+        departed: &HashSet<String>,
+    ) {
+        self.relay_targets.write().await.retain(|id| !departed.contains(id));
+        if let Some(audio) = self.playback.get() {
+            for id in departed {
+                audio.remove_room_peer(id);
+            }
+        }
+        if old_host != state.host_node_id {
+            Self::emit_host_changed(&self.host_changed_cb, &HostChangedPayload {
+                room_id: self.room_id.clone(),
+                old_host_id: old_host,
+                new_host_id: state.host_node_id.clone(),
+            });
+        }
+        Self::emit_peers_updated(&self.peers_updated_cb, state);
     }
 
     fn emit_host_changed(cb: &Option<HostChangedCallback>, payload: &HostChangedPayload) {
@@ -676,41 +993,44 @@ impl RoomSession {
         let session = self.clone();
         let mut cancel_rx = self.cancel_tx.subscribe();
         let task = tokio::spawn(async move {
+            let mut replay = GossipReplayCache::default();
+            *session.gossip_neighbors.write().await = Some(HashSet::new());
             loop {
                 tokio::select! {
                     _ = cancel_rx.recv() => break,
                     item = receiver.next() => {
                         match item {
                             Some(Ok(Event::Received(msg))) => {
-                                if let Ok(room_msg) = RoomGossipMessage::from_bytes(&msg.content) {
-                                    session.handle_gossip_message(room_msg).await.ok();
+                                match open_gossip(&session.gossip_topic, &msg.content, unix_millis(), &mut replay) {
+                                    Ok((from, room_msg, sent_at)) => {
+                                        if let Err(e) = session.handle_gossip_message_at(from, room_msg, sent_at).await {
+                                            eprintln!("[Room] Rejected gossip message from {from}: {e}");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[Room] Dropped unauthenticated gossip message: {e}");
+                                    }
                                 }
                             }
-                            Some(Ok(Event::NeighborUp(_nid))) => {
-                                let my_nickname = session.local_nickname.read().await.clone();
-                                let my_avatar = session.local_avatar_hash.read().await.clone();
-                                let (is_muted, is_deafened) = {
-                                    let st = session.state.read().await;
-                                    st.get_peer(&session.local_node_id)
-                                        .map(|p| (p.is_muted, p.is_deafened))
-                                        .unwrap_or((false, false))
-                                };
-                                let my_joined = RoomGossipMessage::PeerJoined {
-                                    node_id: session.local_node_id.clone(),
-                                    nickname: my_nickname,
-                                    avatar_hash: my_avatar,
-                                    join_timestamp: session.join_timestamp,
-                                };
-                                let _ = session.broadcast_gossip(my_joined).await;
-
-                                let my_state = RoomGossipMessage::PeerStateUpdate {
-                                    node_id: session.local_node_id.clone(),
-                                    is_muted,
-                                    is_deafened,
-                                };
-                                let _ = session.broadcast_gossip(my_state).await;
+                            Some(Ok(Event::NeighborUp(nid))) => {
+                                if let Some(neighbors) = session.gossip_neighbors.write().await.as_mut() {
+                                    if neighbors.is_empty() {
+                                        let now = Instant::now();
+                                        let mut state = session.state.write().await;
+                                        for presence in state.presence.values_mut().filter(|p| p.inactive_since.is_none()) {
+                                            presence.last_seen = now;
+                                        }
+                                        *session.last_heartbeat_received.write().await = now;
+                                    }
+                                    neighbors.insert(nid);
+                                }
+                                session.announce_presence().await;
                             }
-                            Some(Ok(Event::NeighborDown(_nid))) => {}
+                            Some(Ok(Event::NeighborDown(nid))) => {
+                                if let Some(neighbors) = session.gossip_neighbors.write().await.as_mut() {
+                                    neighbors.remove(&nid);
+                                }
+                            }
                             Some(Err(e)) => {
                                 eprintln!("Gossip receiver error: {e}");
                             }
@@ -728,19 +1048,25 @@ impl RoomSession {
     }
 
     pub async fn broadcast_gossip(&self, msg: RoomGossipMessage) -> Result<(), String> {
-        let _ = self.broadcast_tx.send(msg.clone());
-        if let Some(ref sender) = *self.gossip_sender.lock().await {
-            let bytes = msg.to_bytes().map_err(|e| e.to_string())?;
-            sender.broadcast(Bytes::from(bytes)).await.map_err(|e| e.to_string())?;
+        let sender = self.gossip_sender.lock().await;
+        if self.closing.load(Ordering::Acquire) {
+            return Err("Room session is closing".to_string());
         }
+        self.send_gossip(sender.as_ref(), msg).await
+    }
+
+    async fn send_gossip(&self, sender: Option<&GossipSender>, msg: RoomGossipMessage) -> Result<(), String> {
+        let bytes = seal_gossip(&self.secret_key, &self.gossip_topic, &msg)?;
+        if let Some(sender) = sender {
+            sender.broadcast(bytes).await.map_err(|e| e.to_string())?;
+        }
+        let _ = self.broadcast_tx.send(msg);
         Ok(())
     }
 
     /// Implements manual host transfer:
     /// 1. Verifies caller is current host.
-    /// 2. Signs target_node_id with host's Ed25519 SecretKey.
-    /// 3. Broadcasts signed `TransferHost` message.
-    /// 4. Updates local state immediately and emits `room://host-changed` and `room://peers-updated`.
+    /// Broadcasts the new host in a signed room envelope before updating local state.
     pub async fn transfer_host(&self, target_node_id: &str) -> Result<(), String> {
         let mut state = self.state.write().await;
 
@@ -760,21 +1086,19 @@ impl RoomSession {
             ));
         }
 
-        // Sign target_node_id with host's Ed25519 SecretKey
-        let sig = self.secret_key.sign(target_node_id.as_bytes());
-        let sig_bytes = sig.to_bytes().to_vec();
-
-        // Broadcast TransferHost gossip control message
         let msg = RoomGossipMessage::TransferHost {
             new_host_id: target_node_id.to_string(),
-            signature: sig_bytes,
         };
-        let _ = self.broadcast_gossip(msg).await;
+        self.broadcast_gossip(msg).await?;
 
         // Update state immediately
         let old_host_id = state.host_node_id.clone();
+        if state.authoritative_host_id == self.local_node_id {
+            state.authoritative_host_id = target_node_id.to_string();
+        }
         state.set_host(target_node_id.to_string());
         *self.last_heartbeat_received.write().await = Instant::now();
+        self.has_received_heartbeat.store(false, Ordering::Release);
         let st_clone = state.clone();
         drop(state);
 
@@ -790,24 +1114,24 @@ impl RoomSession {
         Ok(())
     }
 
-    /// Handles an incoming TransferHost message from gossip:
-    /// Verifies signature using current host's Ed25519 public key.
-    pub async fn handle_transfer_host(&self, new_host_id: &str, signature: &[u8]) -> Result<(), String> {
+    async fn handle_transfer_host(&self, from: &str, new_host_id: &str) -> Result<(), String> {
         let mut state = self.state.write().await;
         let current_host_id = state.host_node_id.clone();
 
-        let host_pk = PublicKey::from_str(&current_host_id)
-            .map_err(|e| format!("Invalid current host public key: {e}"))?;
-        let sig = Signature::try_from(signature)
-            .map_err(|_| "Invalid Ed25519 signature format".to_string())?;
+        let is_authoritative = state.authoritative_host_id == from;
+        if current_host_id != from && !is_authoritative {
+            return Err("TransferHost must come from the current host".to_string());
+        }
+        if state.get_peer(new_host_id).is_none() {
+            return Err("new host is not a room member".to_string());
+        }
 
-        host_pk
-            .verify(new_host_id.as_bytes(), &sig)
-            .map_err(|e| format!("TransferHost signature verification failed: {e}"))?;
-
-        // Valid signature from current host: apply immediately
+        if is_authoritative {
+            state.authoritative_host_id = new_host_id.to_string();
+        }
         state.set_host(new_host_id.to_string());
         *self.last_heartbeat_received.write().await = Instant::now();
+        self.has_received_heartbeat.store(false, Ordering::Release);
         let st_clone = state.clone();
         drop(state);
 
@@ -822,135 +1146,190 @@ impl RoomSession {
         Ok(())
     }
 
-    /// Handles incoming gossip control messages.
-    pub async fn handle_gossip_message(&self, msg: RoomGossipMessage) -> Result<(), String> {
+    /// Handles gossip control messages. `from` is the authenticated signer of the envelope;
+    /// every message is only accepted when the identity it claims matches `from`.
+    pub async fn handle_gossip_message(
+        &self,
+        from: PublicKey,
+        msg: RoomGossipMessage,
+    ) -> Result<(), String> {
+        self.handle_gossip_message_at(from, msg, unix_millis()).await
+    }
+
+    async fn handle_gossip_message_at(
+        &self,
+        from: PublicKey,
+        msg: RoomGossipMessage,
+        sent_at: u64,
+    ) -> Result<(), String> {
+        if self.closing.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.direct_call.get().is_some_and(|call| from != call.caller && from != call.recipient) {
+            return Err("Gossip signer is outside this direct call".to_string());
+        }
+        let from_id = from.to_string();
         match msg {
             RoomGossipMessage::PeerJoined {
                 node_id,
                 nickname,
                 avatar_hash,
                 join_timestamp,
+                is_muted,
+                is_deafened,
             } => {
+                if node_id != from_id {
+                    return Err("PeerJoined node_id does not match signer".to_string());
+                }
                 if node_id == self.local_node_id {
                     return Ok(());
                 }
-
-                let is_new = {
-                    let st = self.state.read().await;
-                    !st.peers.iter().any(|p| p.node_id == node_id)
-                };
-
-                let st_clone = {
+                let (snapshot, first_announcement, profile_changed) = {
                     let mut state = self.state.write().await;
-                    let is_host = node_id == state.host_node_id;
-                    state.add_or_update_peer(PeerInfo {
+                    let previous_presence = state.presence.get(&node_id);
+                    if previous_presence.is_some_and(|p| {
+                        join_timestamp < p.joined_at || (join_timestamp == p.joined_at
+                            && (p.left || sent_at < p.last_announcement
+                                || (p.inactive_since.is_some() && sent_at == p.last_announcement)))
+                    }) {
+                        return Ok(());
+                    }
+                    let existing = state.get_peer(&node_id);
+                    if (existing.is_none() && state.peers.len() >= MAX_ROOM_PEERS)
+                        || (previous_presence.is_none() && state.presence.len() >= 4 * MAX_ROOM_PEERS)
+                    {
+                        return Err("room is full".to_string());
+                    }
+                    let first_announcement = previous_presence.is_none_or(|p| {
+                        p.joined_at != join_timestamp || p.inactive_since.is_some()
+                    });
+                    let profile_changed = first_announcement || existing.is_none_or(|peer| {
+                        peer.nickname != nickname || peer.avatar_hash != avatar_hash
+                    });
+                    let peer = PeerInfo {
                         node_id: node_id.clone(),
                         nickname: nickname.clone(),
                         avatar_hash: avatar_hash.clone(),
                         join_timestamp,
-                        is_host,
-                        is_muted: false,
-                        is_deafened: false,
+                        is_host: state.is_host(&node_id),
+                        is_muted,
+                        is_deafened,
+                    };
+                    let changed = existing != Some(&peer);
+                    state.presence.insert(node_id.clone(), PeerPresence {
+                        joined_at: join_timestamp,
+                        last_seen: Instant::now(),
+                        last_announcement: sent_at,
+                        inactive_since: None,
+                        left: false,
                     });
-                    state.clone()
+                    let snapshot = changed.then(|| {
+                        state.add_or_update_peer(peer);
+                        state.clone()
+                    });
+                    (snapshot, first_announcement, profile_changed)
                 };
 
-                Self::emit_peers_updated(&self.peers_updated_cb, &st_clone);
-
-                // Auto-update local contacts SQLite table
-                self.db
-                    .handle_profile_handshake(&node_id, &nickname, avatar_hash.as_deref())
-                    .map_err(|e| e.to_string())?;
-
-                if let Some(ref hash) = avatar_hash {
-                    let cb_opt = self.avatar_cb.read().await.clone();
-                    if let Some(cb) = cb_opt {
-                        cb(&node_id, hash);
-                    }
+                if let Some(snapshot) = snapshot {
+                    Self::emit_peers_updated(&self.peers_updated_cb, &snapshot);
                 }
-
-                // If this is a newly seen peer, reply with our own info and state update
-                if is_new {
-                    let my_nickname = self.local_nickname.read().await.clone();
-                    let my_avatar = self.local_avatar_hash.read().await.clone();
-                    let my_joined = RoomGossipMessage::PeerJoined {
-                        node_id: self.local_node_id.clone(),
-                        nickname: my_nickname,
-                        avatar_hash: my_avatar,
-                        join_timestamp: self.join_timestamp,
-                    };
-                    let _ = self.broadcast_gossip(my_joined).await;
-
-                    let my_state = RoomGossipMessage::PeerStateUpdate {
-                        node_id: self.local_node_id.clone(),
-                        is_muted: false,
-                        is_deafened: false,
-                    };
-                    let _ = self.broadcast_gossip(my_state).await;
-                }
-
-                if let Some(ref cb) = self.peer_joined_cb {
+                if first_announcement && let Some(ref cb) = self.peer_joined_cb {
                     cb(&node_id);
                 }
-            }
-            RoomGossipMessage::Heartbeat {
-                host_id,
-                timestamp: _,
-                peer_list: _,
-                peers,
-            } => {
-                let mut updated = false;
-                let mut new_peers = Vec::new();
-                let st_clone = {
-                    let mut state = self.state.write().await;
-                    if host_id == state.host_node_id {
-                        *self.last_heartbeat_received.write().await = Instant::now();
-                        self.has_received_heartbeat.store(true, Ordering::Release);
-                    }
-                    for p in peers {
-                        if p.node_id != self.local_node_id {
-                            let existing = state.peers.iter_mut().find(|ep| ep.node_id == p.node_id);
-                            if let Some(existing_peer) = existing {
-                                if existing_peer.is_host != p.is_host
-                                    || existing_peer.nickname != p.nickname
-                                    || existing_peer.is_muted != p.is_muted
-                                    || existing_peer.is_deafened != p.is_deafened
-                                {
-                                    *existing_peer = p;
-                                    updated = true;
-                                }
-                            } else {
-                                new_peers.push(p.node_id.clone());
-                                state.peers.push(p);
-                                updated = true;
-                            }
-                        }
-                    }
-                    if updated {
-                        state.sort_peers();
-                    }
-                    state.clone()
-                };
-                if updated {
-                    Self::emit_peers_updated(&self.peers_updated_cb, &st_clone);
-                    if let Some(ref cb) = self.peer_joined_cb {
-                        for nid in new_peers {
-                            cb(&nid);
+                if profile_changed {
+                    self.db
+                        .handle_profile_handshake(&node_id, &nickname, avatar_hash.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    if let Some(hash) = avatar_hash {
+                        if let Some(cb) = self.avatar_cb.read().await.clone() {
+                            cb(&node_id, &hash);
                         }
                     }
                 }
             }
-            RoomGossipMessage::TransferHost {
-                new_host_id,
-                signature,
-            } => {
-                self.handle_transfer_host(&new_host_id, &signature).await?;
+            RoomGossipMessage::PeerLeft { join_timestamp, next_host_id } => {
+                if from_id == self.local_node_id {
+                    return Ok(());
+                }
+                {
+                    let mut state = self.state.write().await;
+                    if state.presence.get(&from_id).is_some_and(|p| {
+                        join_timestamp < p.joined_at || (join_timestamp == p.joined_at && p.left)
+                    }) {
+                        return Ok(());
+                    }
+                    let was_member = state.get_peer(&from_id).is_some();
+                    let old_host = state.host_node_id.clone();
+                    let was_host = from_id == old_host || from_id == state.authoritative_host_id;
+                    if !was_member && !was_host && state.presence.len() >= 4 * MAX_ROOM_PEERS {
+                        return Ok(());
+                    }
+                    let now = Instant::now();
+                    state.presence.insert(from_id.clone(), PeerPresence {
+                        joined_at: join_timestamp,
+                        last_seen: now,
+                        last_announcement: sent_at,
+                        inactive_since: Some(now),
+                        left: true,
+                    });
+                    state.remove_peer(&from_id);
+                    if was_host && self.direct_call.get().is_none() {
+                        let successor = next_host_id.map(|id| id.to_string())
+                            .filter(|id| id != &from_id);
+                        let next_host = successor
+                            .or_else(|| state.compute_next_host())
+                            .unwrap_or_else(|| self.local_node_id.clone());
+                        state.authoritative_host_id = next_host.clone();
+                        state.set_host(next_host);
+                        self.has_received_heartbeat.store(false, Ordering::Release);
+                        *self.last_heartbeat_received.write().await = now;
+                    }
+                    if !was_member && !was_host {
+                        return Ok(());
+                    }
+                    self.peer_membership_changed(old_host, &state, &HashSet::from([from_id])).await;
+                }
+            }
+            RoomGossipMessage::Heartbeat { host_id, .. } => {
+                if host_id != from_id {
+                    return Err("Heartbeat host_id does not match signer".to_string());
+                }
+                let restored_host = {
+                    let mut state = self.state.write().await;
+                    if host_id != state.host_node_id && host_id != state.authoritative_host_id {
+                        return Err("Heartbeat must come from the current host".to_string());
+                    }
+                    if state.presence.get(&host_id).is_some_and(|p| p.left) {
+                        return Ok(());
+                    }
+                    *self.last_heartbeat_received.write().await = Instant::now();
+                    self.has_received_heartbeat.store(true, Ordering::Release);
+                    (state.host_node_id != host_id).then(|| {
+                        let previous = state.host_node_id.clone();
+                        state.set_host(host_id.clone());
+                        (previous, state.clone())
+                    })
+                };
+                if let Some((old_host_id, snapshot)) = restored_host {
+                    Self::emit_host_changed(&self.host_changed_cb, &HostChangedPayload {
+                        room_id: self.room_id.clone(),
+                        old_host_id,
+                        new_host_id: host_id,
+                    });
+                    Self::emit_peers_updated(&self.peers_updated_cb, &snapshot);
+                }
+            }
+            RoomGossipMessage::TransferHost { new_host_id } => {
+                self.handle_transfer_host(&from_id, &new_host_id).await?;
             }
             RoomGossipMessage::PeerStateUpdate {
                 node_id,
                 is_muted,
                 is_deafened,
             } => {
+                if node_id != from_id {
+                    return Err("PeerStateUpdate node_id does not match signer".to_string());
+                }
                 let st_clone = {
                     let mut state = self.state.write().await;
                     if let Some(peer) = state.get_peer_mut(&node_id) {
@@ -972,6 +1351,9 @@ impl RoomSession {
                 nickname,
                 avatar_hash,
             } => {
+                if !node_id.is_empty() && node_id != from_id {
+                    return Err("ProfileHandshake node_id does not match signer".to_string());
+                }
                 if !node_id.is_empty() && node_id != self.local_node_id {
                     let st_clone = {
                         let mut state = self.state.write().await;
@@ -1001,9 +1383,16 @@ impl RoomSession {
                 attachment_name,
                 timestamp,
             } => {
+                if sender_id != from_id {
+                    return Err("ChatMessage sender_id does not match signer".to_string());
+                }
                 if sender_id == self.local_node_id {
                     return Ok(());
                 }
+                if !self.is_room_member(&from_id).await {
+                    return Err("ChatMessage must come from a room member".to_string());
+                }
+                validate_room_message(&content, attachment_name.as_deref())?;
                 let msg = Message {
                     id: message_id,
                     chat_id: self.room_id.clone(),
@@ -1015,19 +1404,39 @@ impl RoomSession {
                     delivered: 1,
                     is_edited: 0,
                 };
-                self.db.insert_message(&msg).map_err(|e| e.to_string())?;
-                if let Some(ref cb) = self.chat_message_cb {
-                    cb(&msg);
+                let inserted = self.db.insert_message_if_absent(&msg).map_err(|e| e.to_string())?;
+                if !inserted && self.db.get_message(&msg.id).map_err(|e| e.to_string())?
+                    .is_some_and(|existing| existing.chat_id != self.room_id)
+                {
+                    return Err("message ID already belongs to a different chat".to_string());
+                }
+                if inserted {
+                    if let Some(ref cb) = self.chat_message_cb {
+                        cb(&msg);
+                    }
                 }
             }
             RoomGossipMessage::MessageEdited { message_id, new_content } => {
-                let _ = self.db.edit_message(&message_id, &new_content);
+                validate_room_message(&new_content, None)?;
+                let target = self.db.get_message(&message_id).map_err(|e| e.to_string())?;
+                match target {
+                    Some(existing) if existing.sender_id == from_id && existing.chat_id == self.room_id => {}
+                    Some(_) => return Err("MessageEdited signer is not the message author".to_string()),
+                    None => return Ok(()),
+                }
+                self.db.edit_message(&message_id, &new_content).map_err(|e| e.to_string())?;
                 if let Some(ref cb) = self.chat_edit_cb {
                     cb(&message_id, &new_content);
                 }
             }
             RoomGossipMessage::MessageDeleted { message_id } => {
-                let _ = self.db.delete_message(&message_id);
+                let target = self.db.get_message(&message_id).map_err(|e| e.to_string())?;
+                match target {
+                    Some(existing) if existing.sender_id == from_id && existing.chat_id == self.room_id => {}
+                    Some(_) => return Err("MessageDeleted signer is not the message author".to_string()),
+                    None => return Ok(()),
+                }
+                self.db.delete_message(&message_id).map_err(|e| e.to_string())?;
                 if let Some(ref cb) = self.chat_delete_cb {
                     cb(&message_id);
                 }
@@ -1043,6 +1452,7 @@ impl RoomSession {
         attachment_hash: Option<String>,
         attachment_name: Option<String>,
     ) -> Result<Message, String> {
+        validate_room_message(&content, attachment_name.as_deref())?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1062,7 +1472,7 @@ impl RoomSession {
             attachment_hash: attachment_hash.clone(),
             attachment_name: attachment_name.clone(),
             timestamp: now,
-            delivered: 1,
+            delivered: 0,
             is_edited: 0,
         };
 
@@ -1077,82 +1487,81 @@ impl RoomSession {
             timestamp: now,
         };
 
-        let _ = self.broadcast_gossip(gossip_msg).await;
+        self.broadcast_gossip(gossip_msg).await?;
+        self.db.mark_message_delivered(&msg.id).map_err(|e| e.to_string())?;
 
-        Ok(msg)
+        Ok(Message { delivered: 1, ..msg })
     }
 
 
-    /// Handles an incoming QUIC datagram:
-    /// - If it is a `RelayEnvelope`:
-    ///   - If current node is Host: immediately forwards `payload` via datagram to `target_id` WITHOUT decoding it.
-    ///   - If current node is the target: decodes `payload` as `AudioPacket` and returns it.
-    /// - If it is an `AudioPacket`: returns the decoded packet.
+    /// Accepts audio only from an authenticated member of the current room.
     pub async fn handle_incoming_datagram(
         &self,
-        _from_node: &str,
+        from_node: &str,
         raw_data: &[u8],
     ) -> Result<Option<AudioPacket>, String> {
-        // Check if raw datagram is a RelayEnvelope
-        if let Ok(envelope) = serde_json::from_slice::<RelayEnvelope>(raw_data) {
-            let is_host = {
-                let state = self.state.read().await;
-                state.host_node_id == self.local_node_id
-            };
-
-            if is_host {
-                // "If the current node is Host and receives a RelayEnvelope,
-                // it immediately forwards payload via datagram to target_id without decoding it."
-                let _ = self
-                    .forwarded_datagram_tx
-                    .send((envelope.target_id.clone(), envelope.payload));
-                return Ok(None);
-            } else if envelope.target_id == self.local_node_id {
-                // We are the intended recipient of this relayed audio packet
-                let audio_packet = AudioPacket::from_bytes(&envelope.payload)
-                    .map_err(|e| format!("Failed to decode relayed AudioPacket: {e}"))?;
-                return Ok(Some(audio_packet));
-            } else {
-                return Ok(None);
-            }
+        let state = self.state.read().await;
+        if state.get_peer(from_node).is_none() {
+            return Err(format!("audio datagram from non-member {from_node}"));
         }
-
-        // Direct AudioPacket
-        let packet = AudioPacket::from_bytes(raw_data)
-            .map_err(|e| format!("Failed to decode AudioPacket: {e}"))?;
-        Ok(Some(packet))
+        let from = PublicKey::from_str(from_node).map_err(|e| e.to_string())?;
+        let (route, seq, opus) = decode_audio_datagram(&self.gossip_topic, raw_data)?;
+        let (origin, target) = match route {
+            AudioRoute::Direct => (from, None),
+            AudioRoute::RelayRequest(target) => {
+                if state.host_node_id != self.local_node_id
+                    || target == from
+                    || state.get_peer(&target.to_string()).is_none()
+                {
+                    return Err("invalid audio relay request".to_string());
+                }
+                (from, Some(target))
+            }
+            AudioRoute::Forwarded(origin) => {
+                let origin_id = origin.to_string();
+                if state.host_node_id != from_node
+                    || origin_id == self.local_node_id
+                    || state.get_peer(&origin_id).is_none()
+                {
+                    return Err("unauthorized forwarded audio".to_string());
+                }
+                (origin, None)
+            }
+        };
+        if !self.audio_rate_limit.lock().await.admit(Instant::now(), origin, target) {
+            return Err("audio rate limit exceeded".to_string());
+        }
+        if let Some(target) = target.filter(|id| id.to_string() != self.local_node_id) {
+            let frame = encode_audio_datagram(&self.gossip_topic, AudioRoute::Forwarded(origin), seq, opus)?;
+            self.forwarded_datagram_tx
+                .send((target.to_string(), frame))
+                .map_err(|_| "audio forwarder is unavailable".to_string())?;
+            return Ok(None);
+        }
+        Ok(Some(AudioPacket::new(origin.to_string(), seq, opus.to_vec())))
     }
 
-    /// Prepares an audio frame for transmission:
-    /// - If direct connection to `target_id` is available, returns the raw `AudioPacket` bytes.
-    /// - If direct connection failed or timed out (> 3 seconds), wraps in `RelayEnvelope` destined for Host.
+    pub async fn is_room_member(&self, node_id: &str) -> bool {
+        self.state.read().await.get_peer(node_id).is_some()
+    }
+
+    /// Prepares a direct frame or a request to the current host for a failed direct route.
     pub async fn prepare_audio_datagram(
         &self,
         target_id: &str,
         seq: u64,
         opus_data: Vec<u8>,
     ) -> Result<(String, Vec<u8>), String> {
-        let packet = AudioPacket::new(self.local_node_id.clone(), seq, opus_data);
-        let packet_bytes = packet.to_bytes().map_err(|e| e.to_string())?;
-
-        let requires_relay = {
-            let relays = self.relay_targets.read().await;
-            relays.contains(target_id)
-        };
-
-        if requires_relay {
-            let host_id = {
-                let state = self.state.read().await;
-                state.host_node_id.clone()
-            };
-            let envelope = RelayEnvelope::new(target_id.to_string(), packet_bytes);
-            let envelope_bytes = envelope.to_bytes().map_err(|e| e.to_string())?;
-            // Send envelope to current Room Host
-            Ok((host_id, envelope_bytes))
+        let requires_relay = self.relay_targets.read().await.contains(target_id);
+        let host_id = self.state.read().await.host_node_id.clone();
+        let (destination, route) = if requires_relay && host_id != self.local_node_id && host_id != target_id {
+            let target = PublicKey::from_str(target_id).map_err(|e| e.to_string())?;
+            (host_id, AudioRoute::RelayRequest(target))
         } else {
-            // Direct datagram to target_id
-            Ok((target_id.to_string(), packet_bytes))
-        }
+            (target_id.to_string(), AudioRoute::Direct)
+        };
+        let bytes = encode_audio_datagram(&self.gossip_topic, route, seq, &opus_data)?;
+        Ok((destination, bytes))
     }
 
     /// Broadcasts an Opus audio frame to all remote peers in the room.
@@ -1222,8 +1631,45 @@ impl RoomSession {
         *self.avatar_cb.write().await = Some(cb);
     }
 
-    /// Cleanly closes the room session and terminates background tasks.
+    async fn leave_and_close(&self) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let next_host_id = {
+            let state = self.state.read().await;
+            state.is_host(&self.local_node_id).then(|| {
+                state.peers.iter()
+                    .filter(|peer| peer.node_id != self.local_node_id)
+                    .map(|peer| &peer.node_id)
+                    .min()
+                    .and_then(|id| id.parse().ok())
+            }).flatten()
+        };
+        let departure = RoomGossipMessage::PeerLeft {
+            join_timestamp: self.join_timestamp,
+            next_host_id,
+        };
+        for attempt in 0..3 {
+            let send = async {
+                let sender = self.gossip_sender.lock().await;
+                self.send_gossip(sender.as_ref(), departure.clone()).await
+            };
+            match tokio::time::timeout(Duration::from_secs(1), send).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => eprintln!("[Room] Could not announce departure: {err}"),
+                Err(_) => eprintln!("[Room] Timed out announcing departure"),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        self.closing.store(true, Ordering::Release);
+        self.close().await;
+    }
+
+    /// Closes the room session and terminates background tasks.
     pub async fn close(&self) {
+        self.closing.store(true, Ordering::Release);
         let _ = self.cancel_tx.send(());
         let mut task_lock = self.heartbeat_task.lock().await;
         if let Some(task) = task_lock.take() {
@@ -1233,6 +1679,7 @@ impl RoomSession {
         if let Some(task) = g_lock.take() {
             task.abort();
         }
+        self.gossip_sender.lock().await.take();
     }
 }
 
@@ -1270,8 +1717,7 @@ impl iroh::protocol::ProtocolHandler for AudioProtocolHandler {
     ) -> impl std::future::Future<Output = Result<(), iroh::protocol::AcceptError>> + Send {
         let rm = self.room_manager.clone();
         async move {
-            let remote_id = connection.remote_id().to_string();
-            rm.register_audio_connection(remote_id, connection).await;
+            rm.register_audio_connection(connection).await;
             Ok(())
         }
     }
@@ -1288,10 +1734,13 @@ struct RoomManagerInner {
 #[derive(Clone)]
 pub struct RoomManager {
     pub node_manager: Option<NodeManager>,
+    /// Live identity shared with `NodeManager`; updated in place after a device sync import.
+    identity: Option<Arc<std::sync::RwLock<(SecretKey, String)>>>,
     inner: Arc<RwLock<RoomManagerInner>>,
     audio_connections: Arc<RwLock<HashMap<String, Connection>>>,
     sent_audio_packets: Arc<AtomicU64>,
     recv_audio_packets: Arc<AtomicU64>,
+    dropped_audio_packets: Arc<AtomicU64>,
     last_audio_log: Arc<RwLock<Instant>>,
     db: Database,
     app_handle: Option<tauri::AppHandle>,
@@ -1304,6 +1753,7 @@ impl RoomManager {
         app_handle: Option<tauri::AppHandle>,
     ) -> Self {
         let (secret_key, local_node_id) = node_manager.get_identity_sync();
+        let identity = Some(node_manager.identity_handle());
 
         let inner = Arc::new(RwLock::new(RoomManagerInner {
             current_room: None,
@@ -1315,10 +1765,12 @@ impl RoomManager {
 
         Self {
             node_manager: Some(node_manager),
+            identity,
             inner,
             audio_connections: Arc::new(RwLock::new(HashMap::new())),
             sent_audio_packets: Arc::new(AtomicU64::new(0)),
             recv_audio_packets: Arc::new(AtomicU64::new(0)),
+            dropped_audio_packets: Arc::new(AtomicU64::new(0)),
             last_audio_log: Arc::new(RwLock::new(Instant::now())),
             db,
             app_handle,
@@ -1341,10 +1793,12 @@ impl RoomManager {
 
         Self {
             node_manager: None,
+            identity: None,
             inner,
             audio_connections: Arc::new(RwLock::new(HashMap::new())),
             sent_audio_packets: Arc::new(AtomicU64::new(0)),
             recv_audio_packets: Arc::new(AtomicU64::new(0)),
+            dropped_audio_packets: Arc::new(AtomicU64::new(0)),
             last_audio_log: Arc::new(RwLock::new(Instant::now())),
             db,
             app_handle,
@@ -1365,30 +1819,68 @@ impl RoomManager {
         inner.audio_manager.clone()
     }
 
+    /// Returns the identity used for new rooms: the live shared identity when available.
+    fn live_identity(&self) -> Option<(SecretKey, String)> {
+        self.identity
+            .as_ref()
+            .and_then(|handle| handle.read().ok().map(|guard| guard.clone()))
+    }
+
     pub async fn get_local_node_id(&self) -> String {
+        if let Some((_, node_id)) = self.live_identity() {
+            return node_id;
+        }
         let inner = self.inner.read().await;
         inner.local_node_id.clone()
     }
 
-    pub async fn register_audio_connection(&self, node_id: String, connection: Connection) {
+    /// Closes the active room if the identity changed since it was joined, so no room keeps
+    /// signing gossip with a key that peers no longer expect.
+    pub async fn leave_room_if_identity_changed(&self) {
+        let Some((_, live_id)) = self.live_identity() else { return };
+        let stale = {
+            let inner = self.inner.read().await;
+            inner.local_node_id != live_id
+        };
+        if stale {
+            self.leave_room().await;
+        }
+    }
+
+    pub async fn register_audio_connection(&self, connection: Connection) {
+        let inner = self.inner.read().await;
+        if inner.current_room.is_none() {
+            connection.close(0u32.into(), b"No active room");
+            return;
+        }
+        let node_id = connection.remote_id().to_string();
         {
             let mut conns = self.audio_connections.write().await;
             conns.insert(node_id.clone(), connection.clone());
         }
+        drop(inner);
 
         let rm = self.clone();
-        let nid = node_id.clone();
         tokio::spawn(async move {
             while let Ok(dgram) = connection.read_datagram().await {
-                rm.handle_incoming_audio_datagram(&nid, &dgram).await;
+                rm.handle_incoming_audio_datagram(&node_id, &dgram).await;
             }
-            rm.remove_audio_connection(&nid).await;
+            let mut conns = rm.audio_connections.write().await;
+            if conns.get(&node_id).is_some_and(|active| active.stable_id() == connection.stable_id()) {
+                conns.remove(&node_id);
+            }
         });
     }
 
     pub async fn remove_audio_connection(&self, node_id: &str) {
         let mut conns = self.audio_connections.write().await;
         conns.remove(node_id);
+    }
+
+    async fn close_room_audio_connections(&self) {
+        for (_, connection) in self.audio_connections.write().await.drain() {
+            connection.close(0u32.into(), b"Room session ended");
+        }
     }
 
     pub async fn handle_incoming_audio_datagram(&self, sender_id: &str, raw_data: &[u8]) {
@@ -1407,9 +1899,7 @@ impl RoomManager {
                 }
             }
             Ok(None) => {}
-            Err(e) => {
-                eprintln!("[Audio] Error decoding datagram from {sender_id}: {e}");
-            }
+            Err(_) => { self.dropped_audio_packets.fetch_add(1, Ordering::Relaxed); }
         }
     }
 
@@ -1424,15 +1914,21 @@ impl RoomManager {
             return;
         }
 
-        self.sent_audio_packets.fetch_add(1, Ordering::Relaxed);
-        self.log_audio_stats_if_needed().await;
-
         let conns = self.audio_connections.read().await;
         for (dest_id, bytes) in datagrams {
-            if let Some(conn) = conns.get(&dest_id) {
-                let _ = conn.send_datagram(Bytes::from(bytes));
-            }
+            self.send_audio_datagram(conns.get(&dest_id), bytes);
         }
+        drop(conns);
+        self.log_audio_stats_if_needed().await;
+    }
+
+    fn send_audio_datagram(&self, conn: Option<&Connection>, bytes: Vec<u8>) {
+        let sent = conn.is_some_and(|conn| {
+            conn.max_datagram_size().is_some_and(|max| bytes.len() <= max)
+                && conn.send_datagram(Bytes::from(bytes)).is_ok()
+        });
+        let counter = if sent { &self.sent_audio_packets } else { &self.dropped_audio_packets };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub async fn log_audio_stats_if_needed(&self) {
@@ -1448,8 +1944,9 @@ impl RoomManager {
                 *last = now;
                 let sent = self.sent_audio_packets.load(Ordering::Relaxed);
                 let recv = self.recv_audio_packets.load(Ordering::Relaxed);
-                if sent > 0 || recv > 0 {
-                    println!("[Audio Stats] Sent: {} packets | Received: {} packets", sent, recv);
+                let dropped = self.dropped_audio_packets.load(Ordering::Relaxed);
+                if sent > 0 || recv > 0 || dropped > 0 {
+                    println!("[Audio Stats] Sent: {sent} | Received: {recv} | Dropped: {dropped}");
                 }
             }
         }
@@ -1492,7 +1989,7 @@ impl RoomManager {
                 if let Some(ref nm) = self.node_manager {
                     nm.record_peer_connection(target_pk).await;
                 }
-                self.register_audio_connection(peer_node_id.to_string(), connection).await;
+                self.register_audio_connection(connection).await;
                 if let Some(room) = self.get_current_room().await {
                     room.set_peer_relay_fallback(peer_node_id, false).await;
                 }
@@ -1514,77 +2011,138 @@ impl RoomManager {
         &self,
         room_id_or_ticket: &str,
         host_id: Option<&str>,
-    ) -> Arc<RoomSession> {
+    ) -> Result<Arc<RoomSession>, String> {
+        self.open_room(room_id_or_ticket, host_id, None).await
+    }
+
+    pub async fn create_direct_call(&self, recipient: PublicKey) -> Result<Arc<RoomSession>, String> {
+        self.open_room("Direct call", None, Some(recipient)).await
+    }
+
+    async fn open_room(
+        &self,
+        room_id_or_ticket: &str,
+        host_id: Option<&str>,
+        call_recipient: Option<PublicKey>,
+    ) -> Result<Arc<RoomSession>, String> {
+        let input = room_id_or_ticket.trim();
+        let parsed = if input.starts_with("ticket_") {
+            Some(RoomTicket::from_ticket_string(input)?)
+        } else {
+            RoomTicket::from_ticket_string(input).ok()
+        };
+        let is_joining = parsed.is_some();
+        let valid_name = |name: &str| {
+            !name.is_empty() && name.len() <= 128 && name.trim() == name
+                && PublicKey::from_str(name).is_err()
+        };
+
         let mut inner = self.inner.write().await;
+        if let Some((secret_key, local_node_id)) = self.live_identity() {
+            inner.secret_key = secret_key;
+            inner.local_node_id = local_node_id;
+        }
 
-        let parsed_ticket = RoomTicket::from_ticket_string(room_id_or_ticket).ok();
+        let ticket = if let Some(ticket) = parsed {
+            if !valid_name(&ticket.name)
+                || matches!(&ticket.topic, RoomTopic::Lobby) && ticket.name != "lobby"
+                || (ticket.direct_call.is_none() && matches!(&ticket.topic, RoomTopic::Private { .. })
+                    && ticket.name == "lobby")
+            {
+                return Err("Invalid room invitation ticket".to_string());
+            }
+            if let Some(call) = &ticket.direct_call {
+                let caller = call.caller.to_string();
+                if host_id.is_some_and(|host| host != caller)
+                    || !ticket.matches_direct_call(&caller, &inner.local_node_id)
+                {
+                    return Err("Invitation belongs to a different direct call".to_string());
+                }
+            }
+            ticket
+        } else {
+            if !valid_name(input) {
+                return Err("Invalid room name".to_string());
+            }
+            let direct_call = call_recipient.map(|recipient| DirectCall {
+                caller: inner.secret_key.public(),
+                recipient,
+            });
+            if direct_call.as_ref().is_some_and(|call| call.caller == call.recipient) {
+                return Err("Cannot call your own node".to_string());
+            }
+            if let Some(existing) = &inner.current_room {
+                if existing.local_node_id == inner.local_node_id
+                    && direct_call.is_none()
+                    && existing.direct_call.get().is_none()
+                    && existing.state.read().await.room_name == input
+                {
+                    return Ok(existing.clone());
+                }
+            }
+            let mut ticket = RoomTicket::new(input, direct_call);
+            if let Some(nm) = &self.node_manager {
+                ticket.bootstrap_nodes.extend(nm.get_node_addr().await);
+            }
+            if ticket.direct_call.is_some() && self.node_manager.is_some()
+                && ticket.bootstrap_nodes.is_empty()
+            {
+                return Err("Room networking is still starting".to_string());
+            }
+            ticket
+        };
 
-        let (topic_id, bootstrap_nodes, room_id, effective_host_id, is_joining_with_ticket) =
-            if let Some(ticket) = parsed_ticket {
-                let tid = ticket.topic_id;
-                let short_hex = data_encoding::HEXLOWER.encode(&tid[..6]);
-                let r_id = format!("room_{}", short_hex);
-                let h_id = host_id
-                    .map(|s| s.to_string())
-                    .or_else(|| ticket.bootstrap_nodes.first().map(|a| a.id.to_string()))
-                    .unwrap_or_else(|| inner.local_node_id.clone());
-                (tid, ticket.bootstrap_nodes, r_id, h_id, true)
-            } else {
-                let tid = *iroh_blobs::Hash::new(room_id_or_ticket.as_bytes()).as_bytes();
-                let r_id = room_id_or_ticket.to_string();
-                let h_id = host_id
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| inner.local_node_id.clone());
-                (tid, Vec::new(), r_id, h_id, false)
-            };
+        let topic_id = ticket.topic_id();
+        let room_id = ticket.room_id();
+        let effective_host_id = if let Some(call) = &ticket.direct_call {
+            call.caller.to_string()
+        } else if let Some(host) = host_id {
+            let host = PublicKey::from_str(host).map_err(|_| "Invalid room host ID".to_string())?;
+            if is_joining && ticket.bootstrap_nodes.first().is_none_or(|addr| addr.id != host) {
+                return Err("Invitation does not match the room host".to_string());
+            }
+            host.to_string()
+        } else if is_joining {
+            ticket.bootstrap_nodes.first().map(|addr| addr.id.to_string())
+                .unwrap_or_else(|| inner.local_node_id.clone())
+        } else {
+            inner.local_node_id.clone()
+        };
 
         if let Some(existing) = &inner.current_room {
-            if existing.room_id == room_id {
-                return existing.clone();
+            if existing.gossip_topic == topic_id && existing.local_node_id == inner.local_node_id {
+                return Ok(existing.clone());
             }
-            existing.close().await;
         }
 
         let mut bootstrap_ids = Vec::new();
-        if let Some(ref nm) = self.node_manager {
+        let bootstrap_nodes = if is_joining { ticket.bootstrap_nodes.clone() } else { Vec::new() };
+        if let Some(nm) = &self.node_manager {
             for node_addr in &bootstrap_nodes {
                 nm.add_node_addr(node_addr.clone()).await;
                 bootstrap_ids.push(node_addr.id);
             }
         }
-
-        let generated_ticket_str = if !is_joining_with_ticket {
-            if let Some(ref nm) = self.node_manager {
-                let host_addr = nm.get_node_addr().await;
-                let nodes = host_addr.into_iter().collect::<Vec<_>>();
-                let t = RoomTicket::new(topic_id, nodes);
-                t.to_ticket_string().ok()
-            } else {
-                None
-            }
-        } else {
-            Some(room_id_or_ticket.to_string())
-        };
+        let generated_ticket_str = ticket.to_ticket_string()?;
 
         // Subscribe to iroh-gossip
         let (gossip_sender, gossip_receiver) = if let Some(ref nm) = self.node_manager {
-            if let Some(gossip) = nm.get_gossip().await {
-                match gossip.subscribe(TopicId::from(topic_id), bootstrap_ids).await {
-                    Ok(topic) => {
-                        let (s, r) = topic.split();
-                        (Some(s), Some(r))
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to subscribe to gossip topic: {e}");
-                        (None, None)
-                    }
-                }
-            } else {
-                (None, None)
-            }
+            let gossip = nm.get_gossip().await.ok_or_else(|| "Room networking is still starting".to_string())?;
+            let topic = gossip.subscribe(TopicId::from(topic_id), bootstrap_ids).await
+                .map_err(|error| format!("Failed to subscribe to room: {error}"))?;
+            let (sender, receiver) = topic.split();
+            (Some(sender), Some(receiver))
         } else {
             (None, None)
         };
+
+        if let Some(existing) = &inner.current_room {
+            existing.leave_and_close().await;
+        }
+        self.close_room_audio_connections().await;
+        if let Some(audio) = &inner.audio_manager {
+            audio.clear_room_audio();
+        }
 
         let host_changed_cb = self.app_handle.as_ref().map(|app| {
             let app_handle = app.clone();
@@ -1656,7 +2214,8 @@ impl RoomManager {
             cb
         });
 
-        let session = RoomSession::with_all_callbacks(
+        let session = RoomSession::with_topic_and_callbacks(
+            topic_id,
             room_id.clone(),
             inner.local_node_id.clone(),
             inner.secret_key.clone(),
@@ -1674,10 +2233,16 @@ impl RoomManager {
             *session.gossip_sender.lock().await = Some(s);
         }
 
-        // Set ticket in state
+        if let Some(call) = ticket.direct_call {
+            let _ = session.direct_call.set(call);
+        }
+        if let Some(audio) = &inner.audio_manager {
+            let _ = session.playback.set(audio.clone());
+        }
         {
             let mut st = session.state.write().await;
-            st.ticket = generated_ticket_str;
+            st.room_name = ticket.name;
+            st.ticket = Some(generated_ticket_str);
         }
 
         // Fetch our user profile to set nickname & avatar
@@ -1689,11 +2254,8 @@ impl RoomManager {
         };
         session.set_local_profile(nickname.clone(), avatar_hash.clone()).await;
 
-        // Immediately insert Host/Self into active peers
-        let now_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        // Add the local peer and show the invitation host until their first announcement.
+        let now_ts = session.join_timestamp;
         let is_me_host = inner.local_node_id == effective_host_id;
 
         {
@@ -1761,15 +2323,22 @@ impl RoomManager {
 
         // Host forwarding loop for relayed datagrams
         let mut fwd_rx = session.forwarded_datagram_tx.subscribe();
-        let conns_ref = self.audio_connections.clone();
+        let mut cancel = session.cancel_tx.subscribe();
+        let manager = self.clone();
         tokio::spawn(async move {
-            while let Ok((target_id, payload)) = fwd_rx.recv().await {
-                let conn_opt = {
-                    let conns = conns_ref.read().await;
-                    conns.get(&target_id).cloned()
-                };
-                if let Some(conn) = conn_opt {
-                    let _ = conn.send_datagram(Bytes::from(payload));
+            loop {
+                tokio::select! {
+                    _ = cancel.recv() => break,
+                    frame = fwd_rx.recv() => match frame {
+                        Ok((target_id, payload)) => {
+                            let conns = manager.audio_connections.read().await;
+                            manager.send_audio_datagram(conns.get(&target_id), payload);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                            manager.dropped_audio_packets.fetch_add(count, Ordering::Relaxed);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }
         });
@@ -1792,29 +2361,14 @@ impl RoomManager {
             session.attach_gossip_receiver(recv);
         }
 
-        // Broadcast PeerJoined over gossip (retry 3 times with 500ms intervals)
-        let peer_joined_msg = RoomGossipMessage::PeerJoined {
-            node_id: inner.local_node_id.clone(),
-            nickname,
-            avatar_hash,
-            join_timestamp: now_ts,
-        };
-        let s_clone = session.clone();
-        tokio::spawn(async move {
-            for i in 0..3 {
-                if i > 0 {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                let _ = s_clone.broadcast_gossip(peer_joined_msg.clone()).await;
-            }
-        });
-
         if let Some(ref cb) = inner.avatar_cb {
             session.set_avatar_cb(cb.clone()).await;
         }
 
         inner.current_room = Some(session.clone());
-        session
+        let announce = session.clone();
+        tokio::spawn(async move { announce.announce_presence().await });
+        Ok(session)
     }
 
     pub async fn get_room_ticket(&self) -> Option<String> {
@@ -1858,14 +2412,15 @@ impl RoomManager {
     }
 
     pub async fn leave_room(&self) {
-        crate::network::mobile_service::set_foreground_call_service(false, "", "");
-        self.audio_connections.write().await.clear();
-        if let Some(ref am) = self.get_audio_manager().await {
-            am.set_packet_sender(None);
-        }
         let mut inner = self.inner.write().await;
+        crate::network::mobile_service::set_foreground_call_service(false, "", "");
+        self.close_room_audio_connections().await;
+        if let Some(audio) = &inner.audio_manager {
+            audio.set_packet_sender(None);
+            audio.clear_room_audio();
+        }
         if let Some(room) = inner.current_room.take() {
-            room.close().await;
+            room.leave_and_close().await;
         }
         if let Some(ref app) = self.app_handle {
             use tauri::Emitter;
@@ -1915,12 +2470,7 @@ impl RoomManager {
                 nickname: nickname.to_string(),
                 avatar_hash: avatar_hash.map(|s| s.to_string()),
             };
-            if let Ok(bytes) = msg.to_bytes() {
-                let sender_guard = r.gossip_sender.lock().await;
-                if let Some(ref sender) = *sender_guard {
-                    let _ = sender.broadcast(Bytes::from(bytes)).await;
-                }
-            }
+            let _ = r.broadcast_gossip(msg).await;
             // Also update our own peer info in room state and emit to UI
             let st_clone = {
                 let mut state = r.state.write().await;
@@ -1946,22 +2496,112 @@ mod tests {
 
     #[test]
     fn test_room_ticket_serialization_and_deserialization() {
-        let topic_bytes = [42u8; 32];
         let sk = SecretKey::generate();
         let addr = iroh::EndpointAddr::new(sk.public());
-        let ticket = RoomTicket::new(topic_bytes, vec![addr]);
+        let mut ticket = RoomTicket::new("Friends", None);
+        ticket.bootstrap_nodes.push(addr);
+        let topic_bytes = ticket.topic_id();
 
         let ticket_str = ticket.to_ticket_string().unwrap();
         assert!(ticket_str.starts_with("ticket_"));
 
         let parsed = RoomTicket::from_ticket_string(&ticket_str).unwrap();
-        assert_eq!(parsed.topic_id, topic_bytes);
+        assert_eq!(parsed.topic_id(), topic_bytes);
         assert_eq!(parsed.bootstrap_nodes.len(), 1);
         assert_eq!(parsed.bootstrap_nodes[0].id, sk.public());
 
         // Test FromStr implementation
         let parsed_from_str: RoomTicket = ticket_str.parse().unwrap();
-        assert_eq!(parsed_from_str.topic_id, topic_bytes);
+        assert_eq!(parsed_from_str.topic_id(), topic_bytes);
+    }
+
+    #[test]
+    fn test_private_room_topics_require_the_ticket_secret() {
+        let first = RoomTicket::new("Friends", None);
+        let second = RoomTicket::new("Friends", None);
+        assert_ne!(first.topic_id(), second.topic_id());
+        assert_ne!(first.topic_id(), default_gossip_topic("Friends"));
+        assert_ne!(first.room_id(), second.room_id());
+        assert_eq!(RoomTicket::new("lobby", None).topic_id(), default_gossip_topic("lobby"));
+    }
+
+    fn presence(peer: PublicKey, join_timestamp: u64) -> RoomGossipMessage {
+        RoomGossipMessage::PeerJoined {
+            node_id: peer.to_string(),
+            nickname: "Guest".to_string(),
+            avatar_hash: None,
+            join_timestamp,
+            is_muted: true,
+            is_deafened: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_peer_left_ignores_delayed_presence_and_old_departure_after_rejoin() {
+        let local = SecretKey::generate();
+        let local_id = local.public().to_string();
+        let peer = SecretKey::generate().public();
+        let peer_id = peer.to_string();
+        let room = RoomSession::new("room_presence".to_string(), local_id.clone(), local, local_id,
+            Database::new_in_memory().unwrap(), None, None);
+        room.handle_gossip_message_at(peer, presence(peer, 1), 100).await.unwrap();
+        let old_departure = RoomGossipMessage::PeerLeft { join_timestamp: 1, next_host_id: None };
+        room.handle_gossip_message_at(peer, old_departure.clone(), 110).await.unwrap();
+        room.handle_gossip_message_at(peer, presence(peer, 1), 105).await.unwrap();
+        assert!(!room.is_room_member(&peer_id).await);
+
+        room.handle_gossip_message_at(peer, presence(peer, 2), 120).await.unwrap();
+        room.handle_gossip_message_at(peer, old_departure, 110).await.unwrap();
+        let state = room.state.read().await;
+        let peer = state.get_peer(&peer_id).unwrap();
+        assert_eq!(peer.join_timestamp, 2);
+        assert!(peer.is_muted);
+        drop(state);
+        room.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_isolated_guest_defers_presence_timeout_and_accepts_fresh_presence() {
+        let local = SecretKey::generate();
+        let local_id = local.public().to_string();
+        let peer = SecretKey::generate().public();
+        let surviving_neighbor = SecretKey::generate().public();
+        let peer_id = peer.to_string();
+        let room = RoomSession::new("room_presence_timeout".to_string(), local_id, local,
+            surviving_neighbor.to_string(), Database::new_in_memory().unwrap(), None, None);
+        room.handle_gossip_message_at(peer, presence(peer, 1), 100).await.unwrap();
+        let now = Instant::now();
+        room.state.write().await.presence.get_mut(&peer_id).unwrap().last_seen = now - PRESENCE_TIMEOUT;
+        *room.gossip_neighbors.write().await = Some(HashSet::new());
+        room.expire_presence(now).await;
+        assert!(room.is_room_member(&peer_id).await);
+
+        *room.gossip_neighbors.write().await = Some(HashSet::from([surviving_neighbor]));
+        room.expire_presence(now).await;
+        assert!(!room.is_room_member(&peer_id).await);
+        room.handle_gossip_message_at(peer, presence(peer, 1), 99).await.unwrap();
+        assert!(!room.is_room_member(&peer_id).await);
+        room.handle_gossip_message_at(peer, presence(peer, 1), 101).await.unwrap();
+        assert!(room.is_room_member(&peer_id).await);
+        room.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_host_expires_its_only_guest_after_last_link_drops() {
+        let local = SecretKey::generate();
+        let local_id = local.public().to_string();
+        let guest = SecretKey::generate().public();
+        let guest_id = guest.to_string();
+        let room = RoomSession::new("room_presence_timeout".to_string(), local_id.clone(), local,
+            local_id.clone(), Database::new_in_memory().unwrap(), None, None);
+        room.handle_gossip_message_at(guest, presence(guest, 1), 100).await.unwrap();
+        *room.gossip_neighbors.write().await = Some(HashSet::new());
+        let now = Instant::now();
+        room.state.write().await.presence.get_mut(&guest_id).unwrap().last_seen = now - PRESENCE_TIMEOUT;
+        room.expire_presence(now).await;
+        assert!(!room.is_room_member(&guest_id).await);
+        assert_eq!(room.state.read().await.host_node_id, local_id);
+        room.close().await;
     }
 
     #[test]
@@ -1976,13 +2616,16 @@ mod tests {
             let local_id = sk.public().to_string();
 
             let mgr = RoomManager::new_standalone(local_id.clone(), sk, db, None);
-            let session = mgr.create_or_join_room("lobby", None).await;
+            assert!(mgr.create_or_join_room("ticket_invalid", None).await.is_err());
+            assert!(mgr.get_current_room().await.is_none());
+            let session = mgr.create_or_join_room("lobby", None).await.unwrap();
 
             let st = session.state.read().await;
             assert_eq!(st.room_id, "lobby");
             assert_eq!(st.peers.len(), 1);
             assert_eq!(st.peers[0].node_id, local_id);
             assert!(st.peers[0].is_host);
+            drop(st);
 
             mgr.leave_room().await;
         });
@@ -2154,8 +2797,10 @@ mod tests {
             let db = Database::new_in_memory().unwrap();
             let host_sk = SecretKey::generate();
             let host_id = host_sk.public().to_string();
-            let peer_a_id = "peer_a_id".to_string();
-            let peer_b_id = "peer_b_id".to_string();
+            let peer_a_sk = SecretKey::generate();
+            let peer_a_id = peer_a_sk.public().to_string();
+            let peer_b_sk = SecretKey::generate();
+            let peer_b_id = peer_b_sk.public().to_string();
 
             // 1. Host session
             let host_session = RoomSession::new(
@@ -2169,7 +2814,6 @@ mod tests {
             );
 
             // 2. Peer A session
-            let peer_a_sk = SecretKey::generate();
             let peer_a_session = RoomSession::new(
                 "room_relay".to_string(),
                 peer_a_id.clone(),
@@ -2180,6 +2824,45 @@ mod tests {
                 None,
             );
 
+            let peer_b_session = RoomSession::new(
+                "room_relay".to_string(),
+                peer_b_id.clone(),
+                peer_b_sk,
+                host_id.clone(),
+                db.clone(),
+                None,
+                None,
+            );
+
+            let peer_a = PeerInfo {
+                node_id: peer_a_id.clone(),
+                nickname: "A".to_string(),
+                avatar_hash: None,
+                join_timestamp: 5,
+                is_host: false,
+                is_muted: false,
+                is_deafened: false,
+            };
+            host_session.state.write().await.add_or_update_peer(peer_a.clone());
+            peer_b_session.state.write().await.add_or_update_peer(peer_a);
+            host_session.state.write().await.add_or_update_peer(PeerInfo {
+                node_id: peer_b_id.clone(),
+                nickname: "B".to_string(),
+                avatar_hash: None,
+                join_timestamp: 6,
+                is_host: false,
+                is_muted: false,
+                is_deafened: false,
+            });
+            peer_b_session.state.write().await.add_or_update_peer(PeerInfo {
+                node_id: host_id.clone(),
+                nickname: "Host".to_string(),
+                avatar_hash: None,
+                join_timestamp: 4,
+                is_host: true,
+                is_muted: false,
+                is_deafened: false,
+            });
 
             // Peer A cannot reach Peer B directly (simulate fallback)
             peer_a_session.set_peer_relay_fallback(&peer_b_id, true).await;
@@ -2200,21 +2883,29 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Host does not decode payload!
             assert!(host_result.is_none());
 
             // Host immediately forwards payload to Peer B
             let (forwarded_to, forwarded_payload) = forwarded_rx.recv().await.unwrap();
             assert_eq!(forwarded_to, peer_b_id);
 
-            // Peer B decodes the forwarded payload as AudioPacket
-            let decoded = AudioPacket::from_bytes(&forwarded_payload).unwrap();
+            let decoded = peer_b_session.handle_incoming_datagram(&host_id, &forwarded_payload)
+                .await.unwrap().unwrap();
             assert_eq!(decoded.sender_id, peer_a_id);
             assert_eq!(decoded.seq, 1);
             assert_eq!(decoded.opus_data, opus_data);
 
+            assert!(peer_b_session.handle_incoming_datagram(&peer_a_id, &forwarded_payload).await.is_err());
+            let outsider = SecretKey::generate().public();
+            let invalid_target = encode_audio_datagram(
+                &host_session.gossip_topic, AudioRoute::RelayRequest(outsider), 2, &opus_data,
+            ).unwrap();
+            assert!(host_session.handle_incoming_datagram(&peer_a_id, &invalid_target).await.is_err());
+            assert!(forwarded_rx.try_recv().is_err());
+
             host_session.close().await;
             peer_a_session.close().await;
+            peer_b_session.close().await;
         });
     }
 
@@ -2359,9 +3050,9 @@ mod tests {
                 is_deafened: false,
             });
 
-            // Set last_heartbeat_received to 2500ms ago to simulate timeout after receiving a heartbeat
+            // Simulate a host timeout after the guest received its first heartbeat.
             *session.last_heartbeat_received.write().await =
-                Instant::now() - Duration::from_millis(2500);
+                Instant::now() - HOST_HEARTBEAT_TIMEOUT - Duration::from_millis(500);
             session.has_received_heartbeat.store(true, Ordering::Release);
 
             // Give background loop time to detect timeout and trigger migration
@@ -2469,7 +3160,7 @@ mod tests {
     }
 
     #[test]
-    fn test_heartbeat_peers_merging() {
+    fn test_host_heartbeat_cannot_add_other_peers() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2509,13 +3200,297 @@ mod tests {
                 peers: vec![peer3.clone()],
             };
 
-            session.handle_gossip_message(heartbeat).await.unwrap();
+            let host_pk = PublicKey::from_str(&host_id).unwrap();
+            let other = SecretKey::generate().public();
+            let unauthorized = RoomGossipMessage::Heartbeat {
+                host_id: other.to_string(),
+                timestamp: 1000,
+                peer_list: vec![peer3.node_id.clone()],
+                peers: vec![peer3.clone()],
+            };
+            assert!(session.handle_gossip_message(other, unauthorized).await.is_err());
+            assert!(session.state.read().await.get_peer(&peer3.node_id).is_none());
+            session.state.write().await.set_host(other.to_string());
+            session.handle_gossip_message(host_pk, heartbeat).await.unwrap();
 
             let st = session.state.read().await;
-            assert!(st.peers.iter().any(|p| p.node_id == "peer_3_nid" && p.nickname == "Charlie"));
+            assert_eq!(st.host_node_id, host_id);
+            assert!(st.get_peer(&peer3.node_id).is_none());
 
             session.close().await;
         });
+    }
+
+    #[test]
+    fn test_direct_audio_sender_is_authenticated_connection_identity() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let db = Database::new_in_memory().unwrap();
+            let sk = SecretKey::generate();
+            let me = sk.public().to_string();
+            let session = RoomSession::new("room_auth".to_string(), me.clone(), sk, me.clone(), db, None, None);
+
+            let member_sk = SecretKey::generate();
+            let member_id = member_sk.public().to_string();
+            session.state.write().await.add_or_update_peer(PeerInfo {
+                node_id: member_id.clone(),
+                nickname: "M".to_string(),
+                avatar_hash: None,
+                join_timestamp: 5,
+                is_host: false,
+                is_muted: false,
+                is_deafened: false,
+            });
+
+            let raw = encode_audio_datagram(&session.gossip_topic, AudioRoute::Direct, 7, &[1, 2, 3])
+                .unwrap();
+            let decoded = session
+                .handle_incoming_datagram(&member_id, &raw)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(decoded.sender_id, member_id);
+
+            let stranger_id = SecretKey::generate().public().to_string();
+            assert!(session.handle_incoming_datagram(&stranger_id, &raw).await.is_err());
+
+            session.close().await;
+        });
+    }
+
+    #[test]
+    fn test_audio_packet_rate_limit_is_per_route_and_recovers() {
+        let start = Instant::now();
+        let mut limiter = AudioRateLimit { window_start: start, counts: HashMap::new() };
+        let origin = SecretKey::generate().public();
+        let target = SecretKey::generate().public();
+        for _ in 0..MAX_AUDIO_PACKETS_PER_SECOND {
+            assert!(limiter.admit(start, origin, Some(target)));
+        }
+        assert!(!limiter.admit(start, origin, Some(target)));
+        assert!(limiter.admit(start, origin, None));
+        assert!(limiter.admit(start + Duration::from_secs(1), origin, Some(target)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_twenty_room_members_exchange_signed_gossip() {
+        use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router, Endpoint, RelayMode};
+        use iroh_gossip::Gossip;
+
+        let lookup = MemoryLookup::new();
+        let topic = default_gossip_topic("room_twenty");
+        let host_key = SecretKey::generate();
+        let host_id = host_key.public();
+        let participants = std::iter::once(host_key)
+            .chain((1..20).map(|_| SecretKey::generate()));
+        let mut rooms = Vec::new();
+        let mut started = Vec::new();
+        for key in participants {
+            let id = key.public();
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .secret_key(key.clone())
+                .bind_addr(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .bind()
+                .await
+                .unwrap();
+            endpoint.address_lookup().unwrap().add(lookup.clone());
+            let loopback = endpoint.bound_sockets().into_iter()
+                .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+                .unwrap();
+            lookup.set_endpoint_info(EndpointAddr::new(id).with_ip_addr(loopback));
+            let gossip = Gossip::builder()
+                .max_message_size(MAX_GOSSIP_ENVELOPE_BYTES)
+                .spawn(endpoint.clone());
+            let router = Router::builder(endpoint)
+                .accept(iroh_gossip::ALPN, gossip.clone())
+                .spawn();
+            let room = RoomSession::new(
+                "room_twenty".to_string(),
+                id.to_string(),
+                key,
+                host_id.to_string(),
+                Database::new_in_memory().unwrap(),
+                None,
+                None,
+            );
+            room.state.write().await.add_or_update_peer(PeerInfo {
+                node_id: id.to_string(),
+                nickname: "Participant".to_string(),
+                avatar_hash: None,
+                join_timestamp: room.join_timestamp,
+                is_host: id == host_id,
+                is_muted: false,
+                is_deafened: false,
+            });
+            let bootstrap = started.iter().rev().take(3).copied().collect();
+            let (sender, receiver) = gossip.subscribe(topic.into(), bootstrap).await.unwrap().split();
+            *room.gossip_sender.lock().await = Some(sender);
+            room.attach_gossip_receiver(receiver);
+            if id != host_id {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while room.gossip_neighbors.read().await.as_ref()
+                        .is_none_or(|neighbors| neighbors.is_empty())
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }).await.expect("guest should join the local gossip mesh");
+            }
+            started.push(id);
+            rooms.push((room, router));
+        }
+
+        let all_joined = tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let mut complete = true;
+                for (room, _) in &rooms {
+                    let state = room.state.read().await;
+                    complete &= state.peers.len() == 20 && state.host_node_id == host_id.to_string();
+                }
+                if complete {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await;
+        if all_joined.is_err() {
+            let mut snapshots = Vec::new();
+            for (room, _) in &rooms {
+                let state = room.state.read().await;
+                snapshots.push((state.peers.len(), state.host_node_id == host_id.to_string()));
+            }
+            panic!("expected 20 peers and the original host at every node: {snapshots:?}");
+        }
+
+        // Let the overlay finish rebalancing after the last join before testing steady-state delivery.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let sent = rooms[1].0.send_room_chat("Hello from a guest".to_string(), None, None)
+            .await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while rooms.iter().any(|(room, _)| room.db.get_message(&sent.id).unwrap().is_none()) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("the signed message should reach all participants");
+
+        tokio::time::sleep(HOST_HEARTBEAT_TIMEOUT + Duration::from_secs(1)).await;
+        for (room, _) in &rooms {
+            let state = room.state.read().await;
+            assert_eq!(state.peers.len(), 20);
+            assert_eq!(state.host_node_id, host_id.to_string());
+        }
+        let successor = rooms[0].0.state.read().await.peers.iter()
+            .filter(|peer| peer.node_id != host_id.to_string())
+            .map(|peer| peer.node_id.clone())
+            .min()
+            .unwrap();
+        rooms[0].0.leave_and_close().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut complete = true;
+                for (room, _) in rooms.iter().skip(1) {
+                    let state = room.state.read().await;
+                    complete &= state.peers.len() == 19 && state.host_node_id == successor;
+                }
+                if complete {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("host departure should reach the mesh before the heartbeat timeout");
+
+        for (room, router) in rooms {
+            room.close().await;
+            router.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn test_gossip_envelope_roundtrip_and_forgery_rejection() {
+        let topic = default_gossip_topic("room_signed");
+        let sender_sk = SecretKey::generate();
+        let attacker_sk = SecretKey::generate();
+        let msg = RoomGossipMessage::Heartbeat {
+            host_id: sender_sk.public().to_string(),
+            timestamp: 1,
+            peer_list: Vec::new(),
+            peers: Vec::new(),
+        };
+
+        let sealed = seal_gossip(&sender_sk, &topic, &msg).unwrap();
+        let now = unix_millis();
+        let verify = |topic: &[u8; 32], raw: &[u8]| open_gossip(topic, raw, now, &mut GossipReplayCache::default());
+        let (from, opened, _) = verify(&topic, sealed.as_ref()).unwrap();
+        assert_eq!(from, sender_sk.public());
+        assert_eq!(opened, msg);
+
+        // Same envelope replayed into another topic must fail verification
+        assert!(verify(&default_gossip_topic("other_room"), sealed.as_ref()).is_err());
+
+        // Tampered payload must fail verification
+        let mut envelope: SignedGossipEnvelope = serde_json::from_slice(&sealed).unwrap();
+        let mut payload = base64::engine::general_purpose::STANDARD.decode(&envelope.payload).unwrap();
+        let last = payload.len() - 2;
+        payload[last] ^= 0x01;
+        envelope.payload = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let tampered = serde_json::to_vec(&envelope).unwrap();
+        assert!(verify(&topic, tampered.as_slice()).is_err());
+
+        // Spoofed `from` with the attacker's signature must fail verification
+        let forged = seal_gossip(&attacker_sk, &topic, &msg).unwrap();
+        let mut forged_env: SignedGossipEnvelope = serde_json::from_slice(&forged).unwrap();
+        forged_env.from = sender_sk.public().to_string();
+        let forged_bytes = serde_json::to_vec(&forged_env).unwrap();
+        assert!(verify(&topic, forged_bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn test_gossip_envelope_rejects_replay_and_stale_or_future_timestamps() {
+        let secret = SecretKey::generate();
+        let topic = default_gossip_topic("freshness_test");
+        let msg = RoomGossipMessage::TransferHost { new_host_id: secret.public().to_string() };
+        let sealed = seal_gossip(&secret, &topic, &msg).unwrap();
+        let mut envelope: SignedGossipEnvelope = serde_json::from_slice(&sealed).unwrap();
+        let sent_at = envelope.timestamp;
+        let mut replay = GossipReplayCache::default();
+        open_gossip(&topic, &sealed, sent_at, &mut replay).unwrap();
+        assert!(open_gossip(&topic, &sealed, sent_at + 1, &mut replay).is_err());
+        assert!(open_gossip(&topic, &sealed, sent_at + GOSSIP_CLOCK_SKEW_MS + 1, &mut replay).is_err());
+        assert!(open_gossip(&topic, &sealed, sent_at - GOSSIP_CLOCK_SKEW_MS - 1, &mut replay).is_err());
+        envelope.nonce[0] ^= 1;
+        let tampered = serde_json::to_vec(&envelope).unwrap();
+        assert!(open_gossip(&topic, &tampered, sent_at, &mut replay).is_err());
+    }
+
+    #[test]
+    fn test_direct_call_ticket_binds_parties_and_topic() {
+        let caller_sk = SecretKey::generate();
+        let caller = caller_sk.public();
+        let recipient = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let pair = DirectCall { caller, recipient };
+        let mut ticket = RoomTicket::new("Direct call", Some(pair.clone()));
+        ticket.bootstrap_nodes.push(EndpointAddr::new(caller));
+        let parsed = RoomTicket::from_ticket_string(&ticket.to_ticket_string().unwrap()).unwrap();
+        assert!(parsed.matches_direct_call(&caller.to_string(), &recipient.to_string()));
+        assert!(!parsed.matches_direct_call(&caller.to_string(), &other.to_string()));
+        assert!(!parsed.matches_direct_call(&recipient.to_string(), &caller.to_string()));
+        assert_eq!(parsed.room_id(), ticket.room_id());
+        let topic = ticket.topic_id();
+        assert_ne!(topic, RoomTicket::new("Direct call", Some(pair)).topic_id());
+        let msg = RoomGossipMessage::PeerStateUpdate {
+            node_id: caller_sk.public().to_string(),
+            is_muted: true,
+            is_deafened: false,
+        };
+        let sealed = seal_gossip(&caller_sk, &topic, &msg).unwrap();
+        let (from, opened, _) =
+            open_gossip(&parsed.topic_id(), &sealed, unix_millis(), &mut GossipReplayCache::default()).unwrap();
+        assert_eq!(from, caller_sk.public());
+        assert_eq!(opened, msg);
     }
 
     #[test]
@@ -2532,20 +3507,21 @@ mod tests {
             let host_id = host_sk.public().to_string();
 
             let mgr = RoomManager::new_standalone(my_id.clone(), my_sk, db, None);
-            let session = mgr.create_or_join_room("room_prepop", Some(&host_id)).await;
+            let session = mgr.create_or_join_room("room_prepop", Some(&host_id)).await.unwrap();
 
             let st = session.state.read().await;
             // Both local user AND host should be in state.peers
             assert_eq!(st.peers.len(), 2);
             assert!(st.peers.iter().any(|p| p.node_id == my_id && !p.is_host));
             assert!(st.peers.iter().any(|p| p.node_id == host_id && p.is_host));
+            drop(st);
 
             mgr.leave_room().await;
         });
     }
 
     #[test]
-    fn test_guest_defers_host_migration_until_heartbeat_or_grace_window() {
+    fn test_guest_preserves_host_during_join_and_local_network_loss() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2585,10 +3561,9 @@ mod tests {
                 is_deafened: false,
             });
 
-            // Even if last_heartbeat_received looks >2000ms old, has_received_heartbeat is false
-            // and we are still inside the 9s startup grace window, so host must NOT be migrated.
+            // A guest cannot time out a host whose heartbeat it has never seen.
             *session.last_heartbeat_received.write().await =
-                Instant::now() - Duration::from_millis(2500);
+                Instant::now() - HOST_HEARTBEAT_TIMEOUT - Duration::from_millis(500);
 
             tokio::time::sleep(Duration::from_millis(250)).await;
 
@@ -2596,6 +3571,12 @@ mod tests {
             assert_eq!(st.host_node_id, host_id);
             assert!(st.get_peer(&host_id).is_some());
             drop(st);
+
+            // Losing all local gossip links cannot prove that the established host went away.
+            *session.gossip_neighbors.write().await = Some(HashSet::new());
+            session.has_received_heartbeat.store(true, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(session.state.read().await.host_node_id, host_id);
 
             session.close().await;
         });

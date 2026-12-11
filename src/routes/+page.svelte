@@ -13,6 +13,7 @@
   let currentTheme = $state<ThemeConfig>(initTheme());
   let profile = $state<UserProfile | null>(null);
   let contacts = $state<Contact[]>([]);
+  let dmRequests = $state<string[]>([]);
   let roomState = $state<RoomState | null>(null);
   let networkStatus = $state<NodeNetworkStatus | null>(null);
   let unreadCounts = $state<Record<string, number>>({});
@@ -23,6 +24,14 @@
   let isDeafened = $state<boolean>(false);
   let showSettingsModal = $state<boolean>(false);
   let incomingCall = $state<DirectCallRingPayload | null>(null);
+  type OutgoingCall = {
+    peerId: string;
+    localId: string | null;
+    roomId: string | null;
+    ring: DirectCallRingPayload | null;
+    resolving: boolean;
+  };
+  let outgoingCall: OutgoingCall | null = null;
   let isMobile = $state<boolean>(false);
   let isDrawerOpen = $state<boolean>(false);
   let permissionWarning = $state<string | null>(null);
@@ -130,6 +139,7 @@
     let unlistenSyncImport: (() => void) | undefined;
     let unlistenProfileUpdated: (() => void) | undefined;
     let unlistenContactsUpdated: (() => void) | undefined;
+    let unlistenDmRequests: (() => void) | undefined;
     let unlistenChatEdited: (() => void) | undefined;
     let unlistenChatDeleted: (() => void) | undefined;
     let unlistenMuteToggled: (() => void) | undefined;
@@ -165,9 +175,7 @@
       handleMessageDelivered(payload.message_id);
     }).then((u) => (unlistenChatDelivered = u));
 
-    api.onIncomingCall((ring) => {
-      incomingCall = ring;
-    }).then((u) => (unlistenIncomingCall = u));
+    api.onIncomingCall(receiveCallRing).then((u) => (unlistenIncomingCall = u));
 
     api.onSyncImportCompleted((payload) => {
       api.getMyProfile().then((p) => {
@@ -186,6 +194,13 @@
     api.onContactsUpdated(() => {
       loadContacts();
     }).then((u) => (unlistenContactsUpdated = u));
+    const refreshDmRequests = () => api.getDmContactRequests()
+      .then((requests) => { dmRequests = requests; })
+      .catch(console.error);
+    api.onDmContactRequestsUpdated(refreshDmRequests).then((unlisten) => {
+      unlistenDmRequests = unlisten;
+      refreshDmRequests();
+    }).catch(console.error);
 
     api.onChatMessageEdited((payload) => {
       const idx = messages.findIndex((m) => m.id === payload.message_id);
@@ -204,6 +219,7 @@
     }).then((u) => (unlistenMuteToggled = u));
 
     api.onRoomLeft(() => {
+      outgoingCall = null;
       roomState = null;
       if (activeChatId.startsWith("room_") || activeChatId.startsWith("call_")) {
         activeChatId = "lobby";
@@ -223,6 +239,7 @@
       unlistenSyncImport?.();
       unlistenProfileUpdated?.();
       unlistenContactsUpdated?.();
+      unlistenDmRequests?.();
       unlistenChatEdited?.();
       unlistenChatDeleted?.();
       unlistenMuteToggled?.();
@@ -283,15 +300,67 @@
     return nodeId.length > 12 ? `${nodeId.slice(0, 8)}...` : nodeId;
   }
 
+  function showRoom(state: RoomState, chatId = state.room_id) {
+    if (roomState?.room_id !== state.room_id) roomState = state;
+    activeChatId = chatId;
+    if (isMobile) {
+      mobileTab = "call";
+      isDrawerOpen = false;
+    }
+  }
+
+  function receiveCallRing(ring: DirectCallRingPayload) {
+    if (roomState?.room_id.startsWith("call_") && roomState.peers.some((peer) => peer.node_id === ring.caller_id)) {
+      return;
+    }
+    const call = outgoingCall;
+    if (call?.peerId === ring.caller_id) {
+      if (!call.resolving) {
+        call.ring = ring;
+        if (call.roomId !== null) void resolveCrossedCall(call);
+      }
+      return;
+    }
+    incomingCall = ring;
+  }
+
+  async function resolveCrossedCall(call: OutgoingCall) {
+    const ring = call.ring;
+    if (outgoingCall !== call || !ring || !call.localId || call.resolving) return;
+    // Canonical node IDs are ASCII. Both endpoints retain the lower caller's room.
+    call.ring = null;
+    if (call.localId < ring.caller_id) return;
+    call.resolving = true;
+    try {
+      const state = await api.joinRoom(ring.room_ticket, ring.caller_id);
+      if (outgoingCall === call) {
+        outgoingCall = null;
+        showRoom(state, ring.caller_id);
+      }
+    } catch (err) {
+      if (outgoingCall === call) incomingCall = ring;
+      console.error("Failed to resolve crossed call:", err);
+    } finally {
+      call.resolving = false;
+    }
+  }
+
   async function handleAcceptCall() {
-    if (!incomingCall) return;
-    const ticket = incomingCall.room_ticket;
-    const caller = incomingCall.caller_id;
+    const ring = incomingCall;
+    if (!ring) return;
     incomingCall = null;
-    const allowed = await checkMicPermissionOrAlert();
-    if (!allowed) return;
-    handleJoinRoom(ticket);
-    activeChatId = caller;
+    try {
+      if (!await checkMicPermissionOrAlert()) {
+        incomingCall ??= ring;
+        return;
+      }
+      outgoingCall = null;
+      const state = await api.joinRoom(ring.room_ticket, ring.caller_id);
+      showRoom(state, ring.caller_id);
+    } catch (err) {
+      incomingCall ??= ring;
+      console.error("Failed to accept direct call:", err);
+    }
   }
 
   function handleDeclineCall() {
@@ -299,22 +368,18 @@
   }
 
   async function handleJoinRoom(roomId: string) {
-    const allowed = await checkMicPermissionOrAlert();
-    if (!allowed) return;
+    if (!await checkMicPermissionOrAlert()) return;
     try {
       const state = await api.joinRoom(roomId);
-      roomState = state;
-      activeChatId = roomId;
-      if (isMobile) {
-        mobileTab = "call";
-        isDrawerOpen = false;
-      }
+      outgoingCall = null;
+      showRoom(state);
     } catch (err) {
       console.error("Failed to join room:", err);
     }
   }
 
   async function handleLeaveRoom() {
+    outgoingCall = null;
     try {
       await api.leaveRoom();
       roomState = null;
@@ -327,18 +392,38 @@
   }
 
   async function handleDirectCall(contactNodeId: string) {
-    const allowed = await checkMicPermissionOrAlert();
-    if (!allowed) return;
+    if (outgoingCall?.roomId === null || outgoingCall?.resolving) return;
+    if (roomState?.room_id.startsWith("call_") && roomState.peers.some((peer) => peer.node_id === contactNodeId)) return;
+    const call: OutgoingCall = {
+      peerId: contactNodeId,
+      localId: null,
+      roomId: null,
+      ring: incomingCall?.caller_id === contactNodeId ? incomingCall : null,
+      resolving: false,
+    };
+    if (call.ring) incomingCall = null;
+    outgoingCall = call;
     try {
-      const state = await api.startDirectCall(contactNodeId);
-      roomState = state;
-      activeChatId = contactNodeId;
-      if (isMobile) {
-        mobileTab = "call";
-        isDrawerOpen = false;
+      if (!await checkMicPermissionOrAlert() || outgoingCall !== call) return;
+      call.localId = profile?.node_id ?? (await api.getMyProfile()).node_id;
+      if (outgoingCall !== call) return;
+      if (call.ring && call.localId > call.peerId) {
+        await resolveCrossedCall(call);
+        return;
       }
+
+      const state = await api.startDirectCall(contactNodeId);
+      if (outgoingCall !== call) return;
+      call.roomId = state.room_id;
+      showRoom(state, contactNodeId);
+      await resolveCrossedCall(call);
     } catch (err) {
       console.error("Failed to start direct call:", err);
+    } finally {
+      if (outgoingCall === call && call.roomId === null) {
+        outgoingCall = null;
+        incomingCall ??= call.ring;
+      }
     }
   }
 
@@ -374,6 +459,11 @@
 />
 
 <main class="app-layout" class:mobile-mode={isMobile}>
+  {#if dmRequests.length > 0 && !showSettingsModal}
+    <button class="dm-request-notice" onclick={() => openSettings("network")}>
+      {t("settings.dmRequestsNotice", { count: dmRequests.length })}
+    </button>
+  {/if}
   {#if !isMobile}
     <!-- DESKTOP 2-COLUMN VIEW -->
     <div class="sidebar-wrapper">
@@ -408,7 +498,7 @@
           >
             <span class="live-dot pulse"></span>
             <span class="banner-title">
-              🔊 {roomState.room_id.startsWith("call_") ? t("call.directCallTitle") : t("call.inRoom")}: <strong>{roomState.room_id}</strong>
+              🔊 {roomState.room_id.startsWith("call_") ? t("call.directCallTitle") : t("call.inRoom")}: <strong>{roomState.room_name || roomState.room_id}</strong>
             </span>
             <span class="banner-peer-count">
               ({t("call.activePeers", { count: roomState.peers.length, peerText: roomState.peers.length === 1 ? t("call.peerSingular") : t("call.peerPlural") })})
@@ -434,6 +524,7 @@
 
       <ChatView
         {activeChatId}
+        roomName={roomState?.room_id === activeChatId ? roomState.room_name : undefined}
         {profile}
         {contacts}
         {messages}
@@ -505,7 +596,7 @@
               <div class="banner-left">
                 <span class="live-dot pulse"></span>
                 <span class="banner-title">
-                  {t("mobile.activeVoiceCall")}: <strong>{roomState.room_id}</strong>
+                  {t("mobile.activeVoiceCall")}: <strong>{roomState.room_name || roomState.room_id}</strong>
                 </span>
               </div>
               <button class="banner-btn return-btn" onclick={() => (mobileTab = "call")}>
@@ -517,6 +608,7 @@
           <div class="mobile-screen-scrollable">
             <ChatView
               {activeChatId}
+              roomName={roomState?.room_id === activeChatId ? roomState.room_name : undefined}
               {profile}
               {contacts}
               {messages}
@@ -821,6 +913,7 @@
   {#if showSettingsModal}
     <SettingsModal
       bind:currentTheme
+      {dmRequests}
       initialTab={settingsInitialTab}
       onClose={() => (showSettingsModal = false)}
       onSyncCompleted={() => {
@@ -863,6 +956,19 @@
 </main>
 
 <style>
+  .dm-request-notice {
+    position: fixed;
+    inset-inline-end: 1rem;
+    top: max(1rem, env(safe-area-inset-top));
+    z-index: 20;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--accent-primary);
+    border-radius: 0.5rem;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
   :global(:root) {
     --bg-primary: #0f1115;
     --bg-secondary: #161920;

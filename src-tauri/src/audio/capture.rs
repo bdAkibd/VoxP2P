@@ -14,6 +14,45 @@ pub const VAD_HANGOVER_FRAMES: u32 = 10; // 200ms hangover after speech stops
 pub type AudioPacketSender = Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>;
 pub type AudioLoopbackSender = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
+/// Scale factor between our [-1, 1] float PCM and the i16 range that RNNoise (`nnnoiseless`) expects.
+const RNNOISE_PCM_SCALE: f32 = 32768.0;
+
+/// Runs one 960-sample frame through RNNoise (two 480-sample chunks). Returns the denoised frame
+/// in [-1, 1] and the speech probability reported by the network.
+fn denoise_frame(
+    denoiser: &mut DenoiseState<'static>,
+    pcm: &[f32; OPUS_FRAME_SAMPLES],
+) -> ([f32; OPUS_FRAME_SAMPLES], f32) {
+    let mut out = [0.0f32; OPUS_FRAME_SAMPLES];
+    let mut vad_max = 0.0f32;
+    for (chunk_in, chunk_out) in pcm
+        .chunks_exact(RNNOISE_CHUNK_SAMPLES)
+        .zip(out.chunks_exact_mut(RNNOISE_CHUNK_SAMPLES))
+    {
+        let mut scaled_in = [0.0f32; RNNOISE_CHUNK_SAMPLES];
+        for (dst, src) in scaled_in.iter_mut().zip(chunk_in) {
+            *dst = src * RNNOISE_PCM_SCALE;
+        }
+        let mut scaled_out = [0.0f32; RNNOISE_CHUNK_SAMPLES];
+        let vad = denoiser.process_frame(&mut scaled_out, &scaled_in);
+        vad_max = vad_max.max(vad);
+        for (dst, src) in chunk_out.iter_mut().zip(scaled_out.iter()) {
+            *dst = src / RNNOISE_PCM_SCALE;
+        }
+    }
+    (out, vad_max)
+}
+
+/// Decides whether a frame is speech. With RNNoise the network probability is authoritative;
+/// without it the energy gate is the only signal, so it must be a real energy threshold.
+fn is_speech(vad_prob: f32, rms: f32, threshold: f32, rnnoise_enabled: bool) -> bool {
+    if rnnoise_enabled {
+        vad_prob >= threshold
+    } else {
+        rms >= threshold * 0.1
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
     pub id: String,
@@ -236,24 +275,7 @@ impl AudioCapturePipeline {
                 .denoise_state
                 .lock()
                 .map_err(|e| format!("Denoiser lock poisoned: {e}"))?;
-
-            // First 480 samples
-            let mut chunk1_in = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            chunk1_in.copy_from_slice(&gained_pcm[..RNNOISE_CHUNK_SAMPLES]);
-            let mut chunk1_out = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            let vad1 = denoiser.process_frame(&mut chunk1_out, &chunk1_in);
-
-            // Second 480 samples
-            let mut chunk2_in = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            chunk2_in.copy_from_slice(&gained_pcm[RNNOISE_CHUNK_SAMPLES..]);
-            let mut chunk2_out = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            let vad2 = denoiser.process_frame(&mut chunk2_out, &chunk2_in);
-
-            let mut out = [0.0f32; OPUS_FRAME_SAMPLES];
-            out[..RNNOISE_CHUNK_SAMPLES].copy_from_slice(&chunk1_out);
-            out[RNNOISE_CHUNK_SAMPLES..].copy_from_slice(&chunk2_out);
-
-            (out, vad1.max(vad2))
+            denoise_frame(&mut denoiser, &gained_pcm)
         } else {
             (gained_pcm, 1.0)
         };
@@ -277,7 +299,7 @@ impl AudioCapturePipeline {
         self.mic_level.store(f32_to_atomic(rms), Ordering::Release);
 
         // 4. Voice Activity Detection (VAD) + Hangover logic
-        let speech_active = vad_prob >= vad_threshold || rms >= (vad_threshold * 0.15);
+        let speech_active = is_speech(vad_prob, rms, vad_threshold, enable_ns);
 
         let should_transmit = if speech_active {
             self.hangover_frames
@@ -523,22 +545,7 @@ impl DspHandles {
                 Ok(d) => d,
                 Err(_) => return Ok(()),
             };
-
-            let mut chunk1_in = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            chunk1_in.copy_from_slice(&gained_pcm[..RNNOISE_CHUNK_SAMPLES]);
-            let mut chunk1_out = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            let vad1 = denoiser.process_frame(&mut chunk1_out, &chunk1_in);
-
-            let mut chunk2_in = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            chunk2_in.copy_from_slice(&gained_pcm[RNNOISE_CHUNK_SAMPLES..]);
-            let mut chunk2_out = [0.0f32; RNNOISE_CHUNK_SAMPLES];
-            let vad2 = denoiser.process_frame(&mut chunk2_out, &chunk2_in);
-
-            let mut out = [0.0f32; OPUS_FRAME_SAMPLES];
-            out[..RNNOISE_CHUNK_SAMPLES].copy_from_slice(&chunk1_out);
-            out[RNNOISE_CHUNK_SAMPLES..].copy_from_slice(&chunk2_out);
-
-            (out, vad1.max(vad2))
+            denoise_frame(&mut denoiser, &gained_pcm)
         } else {
             (gained_pcm, 1.0)
         };
@@ -560,7 +567,7 @@ impl DspHandles {
 
         self.mic_level.store(f32_to_atomic(rms), Ordering::Release);
 
-        let speech_active = vad_prob >= vad_threshold || rms >= (vad_threshold * 0.15);
+        let speech_active = is_speech(vad_prob, rms, vad_threshold, enable_ns);
 
         let should_transmit = if speech_active {
             self.hangover_frames

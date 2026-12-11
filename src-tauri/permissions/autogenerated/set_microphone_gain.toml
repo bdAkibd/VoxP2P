@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-microphone-gain"
+description = "Enables the set_microphone_gain command without any pre-configured scope."
+commands.allow = ["set_microphone_gain"]
+
+[[permission]]
+identifier = "deny-set-microphone-gain"
+description = "Denies the set_microphone_gain command without any pre-configured scope."
+commands.deny = ["set_microphone_gain"]

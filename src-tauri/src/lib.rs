@@ -4,6 +4,9 @@ pub mod network;
 pub mod storage;
 
 #[cfg(desktop)]
+static TRAY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(desktop)]
 fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton};
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -91,12 +94,14 @@ use ipc::commands::{
     attach_file,
     attach_file_bytes,
     delete_contact,
+    dismiss_dm_contact_request,
     delete_message,
     download_attachment,
     edit_message,
     ensure_audio_started,
     get_attachment_preview,
     get_contacts,
+    get_dm_contact_requests,
     get_messages,
     get_my_profile,
     get_network_status,
@@ -130,6 +135,7 @@ use ipc::commands::{
     set_rnnoise,
     set_vad_threshold,
     start_device_sync_host,
+    stop_device_sync_host,
     start_direct_call,
     sync_devices,
     transfer_host,
@@ -150,9 +156,6 @@ use storage::db::Database;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    std::panic::set_hook(Box::new(|panic_info| {
-        eprintln!("[VoxP2P][PANIC] {panic_info}");
-    }));
     eprintln!("[VoxP2P] Starting VoxP2P runtime");
 
     let builder = tauri::Builder::default()
@@ -170,8 +173,11 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            let _ = window.hide();
+            // Hiding is only safe when the tray icon exists; otherwise the app would be unreachable.
+            if TRAY_READY.load(std::sync::atomic::Ordering::Acquire) {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         }
     });
 
@@ -180,18 +186,28 @@ pub fn run() {
 
     builder
         .setup(|app| {
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."));
-            std::fs::create_dir_all(&app_data_dir).ok();
+            let app_data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&app_data_dir)?;
             eprintln!("[VoxP2P] Setup initialized with app_data_dir={}", app_data_dir.display());
 
             let db_path = app_data_dir.join("voxp2p.db");
-            let db_key = Database::get_or_create_db_key(&app_data_dir);
-            let db = Database::new_with_key(db_path, Some(&db_key)).expect("failed to initialize sqlite database");
-            let node_manager =
-                NodeManager::new(db.clone()).expect("failed to initialize node manager");
+            if Database::has_plaintext_header(&db_path)? {
+                return Err(format!(
+                    "This build requires a new encrypted database. Move the old development database \
+                     and its sidecars out of {} before restarting.",
+                    app_data_dir.display()
+                ).into());
+            }
+            let db_key = crate::storage::keystore::load_or_create_db_key()
+                .map_err(|e| format!("Cannot unlock local database: {e}"))?;
+            let db = Database::open_encrypted(&db_path, &db_key).map_err(|e| {
+                format!(
+                    "Failed to open encrypted database at {} (wrong key or corrupted file): {e}",
+                    db_path.display()
+                )
+            })?;
+            let node_manager = NodeManager::new(db.clone())
+                .map_err(|e| format!("Failed to initialize node identity: {e}"))?;
             let room_manager = RoomManager::new(
                 node_manager.clone(),
                 db.clone(),
@@ -324,8 +340,9 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
-                if let Err(e) = setup_system_tray(app) {
-                    eprintln!("Warning: Failed to setup system tray: {e}");
+                match setup_system_tray(app) {
+                    Ok(()) => TRAY_READY.store(true, std::sync::atomic::Ordering::Release),
+                    Err(e) => eprintln!("Warning: Failed to setup system tray: {e}"),
                 }
             }
 
@@ -335,6 +352,8 @@ pub fn run() {
             get_my_profile,
             update_profile,
             add_contact,
+            dismiss_dm_contact_request,
+            get_dm_contact_requests,
             get_node_status,
             get_network_status,
             get_contacts,
@@ -373,6 +392,7 @@ pub fn run() {
             sync_devices,
             import_sync_ticket,
             start_device_sync_host,
+            stop_device_sync_host,
             import_from_sync_qr,
             update_profile_avatar,
             get_avatar,
