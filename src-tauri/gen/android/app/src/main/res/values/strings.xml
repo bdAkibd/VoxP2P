@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="call_notification_title">VoxP2P</string>
+    <string name="call_notification_text">Voice call in progress</string>
+    <string name="call_notification_channel">Active calls</string>
+    <string name="call_notification_channel_description">Shows the status of an active voice call</string>
+</resources>

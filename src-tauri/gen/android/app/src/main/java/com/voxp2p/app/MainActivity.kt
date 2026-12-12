@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.os.Message
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
@@ -30,9 +31,10 @@ import java.util.concurrent.TimeUnit
 @Keep
 class MainActivity : TauriActivity() {
     companion object {
-        private const val REQ_STARTUP_PERMISSIONS = 1001
         private const val REQ_AUDIO_PERMISSION = 1002
         private const val REQ_CAMERA_PERMISSION = 1003
+        private const val REQ_CALL_NOTIFICATIONS = 1004
+        private const val ASKED_CALL_NOTIFICATIONS = "asked_call_notifications"
         private const val PERMISSION_WAIT_TIMEOUT_SECS = 60L
         @Volatile private var activeActivity: WeakReference<MainActivity>? = null
 
@@ -54,7 +56,6 @@ class MainActivity : TauriActivity() {
         }
         super.onCreate(savedInstanceState)
 
-        requestStartupPermissions()
         window?.decorView?.post { setupWebViewChromeClient() }
     }
 
@@ -70,18 +71,24 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        finishPermissionRequest(REQ_AUDIO_PERMISSION)
+        finishPermissionRequest(REQ_CAMERA_PERMISSION)
         if (activeActivity?.get() === this) {
             activeActivity = null
         }
         super.onDestroy()
     }
 
-    fun startCallService(title: String, text: String) {
-        CallService.startService(this, title, text)
+    fun startCallService(title: String?, text: String?) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && CallService.startService(this, title, text)) {
+                requestCallNotificationPermission()
+            }
+        }
     }
 
     fun stopCallService() {
-        CallService.stopService(this)
+        runOnUiThread { CallService.stopService(this) }
     }
 
     fun hasRecordAudioPermission(): Boolean {
@@ -125,67 +132,61 @@ class MainActivity : TauriActivity() {
         requestCode: Int,
         isAudio: Boolean
     ): Boolean {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            ActivityCompat.requestPermissions(this, arrayOf(permission), requestCode)
-            return false
-        }
-
-        val latch = CountDownLatch(1)
-        synchronized(permissionLock) {
-            if (isAudio) {
-                audioPermissionLatch?.countDown()
-                audioPermissionLatch = latch
-            } else {
-                cameraPermissionLatch?.countDown()
-                cameraPermissionLatch = latch
+        var shouldRequest = false
+        val latch = synchronized(permissionLock) {
+            val existing = if (isAudio) audioPermissionLatch else cameraPermissionLatch
+            existing ?: CountDownLatch(1).also {
+                shouldRequest = true
+                if (isAudio) audioPermissionLatch = it else cameraPermissionLatch = it
             }
         }
 
-        runOnUiThread {
+        if (shouldRequest) {
+            runOnUiThread {
+                try {
+                    if (isFinishing || isDestroyed ||
+                        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        finishPermissionRequest(requestCode)
+                    } else {
+                        ActivityCompat.requestPermissions(this, arrayOf(permission), requestCode)
+                    }
+                } catch (e: Exception) {
+                    Log.w("VoxP2P", "Could not request $permission", e)
+                    finishPermissionRequest(requestCode)
+                }
+            }
+        }
+
+        if (Looper.myLooper() != Looper.getMainLooper()) {
             try {
-                ActivityCompat.requestPermissions(this, arrayOf(permission), requestCode)
-            } catch (e: Exception) {
-                e.printStackTrace()
-                latch.countDown()
+                latch.await(PERMISSION_WAIT_TIMEOUT_SECS, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
-        }
-
-        try {
-            latch.await(PERMISSION_WAIT_TIMEOUT_SECS, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
         }
 
         return if (isAudio) hasRecordAudioPermission() else hasCameraPermission()
     }
 
-    private fun requestStartupPermissions() {
-        val missing = mutableListOf<String>()
-        if (!hasRecordAudioPermission()) {
-            missing.add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (!hasCameraPermission()) {
-            missing.add(Manifest.permission.CAMERA)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val hasNotif = ContextCompat.checkSelfPermission(
+    private fun requestCallNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED
+        ) return
+
+        val preferences = getPreferences(Context.MODE_PRIVATE)
+        if (preferences.getBoolean(ASKED_CALL_NOTIFICATIONS, false)) return
+
+        try {
+            ActivityCompat.requestPermissions(
                 this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!hasNotif) {
-                missing.add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-        if (missing.isNotEmpty()) {
-            try {
-                ActivityCompat.requestPermissions(
-                    this,
-                    missing.toTypedArray(),
-                    REQ_STARTUP_PERMISSIONS
-                )
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_CALL_NOTIFICATIONS
+            )
+            preferences.edit().putBoolean(ASKED_CALL_NOTIFICATIONS, true).apply()
+        } catch (e: Exception) {
+            Log.w("VoxP2P", "Could not request call notification permission", e)
         }
     }
 
@@ -195,12 +196,16 @@ class MainActivity : TauriActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        finishPermissionRequest(requestCode)
+    }
+
+    private fun finishPermissionRequest(requestCode: Int) {
         synchronized(permissionLock) {
-            if (requestCode == REQ_AUDIO_PERMISSION || requestCode == REQ_STARTUP_PERMISSIONS) {
+            if (requestCode == REQ_AUDIO_PERMISSION) {
                 audioPermissionLatch?.countDown()
                 audioPermissionLatch = null
             }
-            if (requestCode == REQ_CAMERA_PERMISSION || requestCode == REQ_STARTUP_PERMISSIONS) {
+            if (requestCode == REQ_CAMERA_PERMISSION) {
                 cameraPermissionLatch?.countDown()
                 cameraPermissionLatch = null
             }

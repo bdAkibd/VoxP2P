@@ -119,6 +119,7 @@ use ipc::commands::{
     list_audio_input_devices,
     list_audio_output_devices,
     request_mic_permission,
+    request_android_camera_permission,
     save_theme,
     send_direct_message,
     send_message,
@@ -280,7 +281,8 @@ pub fn run() {
             start_call_foreground_service,
             stop_call_foreground_service,
             ensure_audio_started,
-            request_mic_permission
+            request_mic_permission,
+            request_android_camera_permission
         ])
         .run(context);
 

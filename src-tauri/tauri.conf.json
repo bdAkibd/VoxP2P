@@ -35,6 +35,9 @@
     ],
     "android": {
       "minSdkVersion": 29
+    },
+    "macOS": {
+      "entitlements": "Entitlements.plist"
     }
   }
 }

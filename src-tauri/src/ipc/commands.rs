@@ -237,6 +237,13 @@ pub async fn request_mic_permission(
 }
 
 #[tauri::command]
+pub async fn request_android_camera_permission() -> Result<bool, String> {
+    tokio::task::spawn_blocking(crate::network::mobile_service::request_android_camera_permission)
+        .await
+        .map_err(|e| format!("Failed to request camera permission: {e}"))
+}
+
+#[tauri::command]
 pub fn set_mute(
     muted: bool,
     audio_manager: State<'_, Arc<AudioManager>>,
@@ -371,11 +378,7 @@ pub async fn start_direct_call(
         return Err(error);
     }
 
-    crate::network::mobile_service::set_foreground_call_service(
-        true,
-        "VoxP2P",
-        "Активный защищенный звонок",
-    );
+    crate::network::mobile_service::set_foreground_call_service(true, None, None);
 
     Ok(state)
 }
@@ -391,18 +394,13 @@ pub async fn join_room(
         .await?;
     let st = session.state.read().await;
 
-    crate::network::mobile_service::set_foreground_call_service(
-        true,
-        "VoxP2P",
-        "Активный защищенный звонок",
-    );
+    crate::network::mobile_service::set_foreground_call_service(true, None, None);
 
     Ok(st.clone())
 }
 
 #[tauri::command]
 pub async fn leave_room(room_manager: State<'_, RoomManager>) -> Result<(), String> {
-    crate::network::mobile_service::set_foreground_call_service(false, "", "");
     room_manager.leave_room().await;
     Ok(())
 }
@@ -853,14 +851,12 @@ pub async fn start_call_foreground_service(
     title: Option<String>,
     text: Option<String>,
 ) -> Result<(), String> {
-    let t = title.unwrap_or_else(|| "VoxP2P".to_string());
-    let txt = text.unwrap_or_else(|| "Активный защищенный звонок".to_string());
-    crate::network::mobile_service::set_foreground_call_service(true, &t, &txt);
+    crate::network::mobile_service::set_foreground_call_service(true, title.as_deref(), text.as_deref());
     Ok(())
 }
 
 #[tauri::command]
 pub async fn stop_call_foreground_service() -> Result<(), String> {
-    crate::network::mobile_service::set_foreground_call_service(false, "", "");
+    crate::network::mobile_service::set_foreground_call_service(false, None, None);
     Ok(())
 }

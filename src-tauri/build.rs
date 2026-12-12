@@ -54,6 +54,7 @@ const APP_COMMANDS: &[&str] = &[
     "stop_call_foreground_service",
     "ensure_audio_started",
     "request_mic_permission",
+    "request_android_camera_permission",
 ];
 
 fn main() {

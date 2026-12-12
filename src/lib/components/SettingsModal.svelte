@@ -450,23 +450,38 @@
 
   async function handleScanQrWithCamera() {
     qrImportError = null;
-    try {
-      let scannerAvailable = true;
+    const isAndroid = /android/i.test(navigator.userAgent);
+    if (isAndroid) {
       try {
-        let perm = await checkPermissions();
-        if (perm !== "granted") {
-          perm = await requestPermissions();
-        }
-        if (perm !== "granted") {
+        if (!await api.requestCameraPermission()) {
           qrImportError = "Доступ к камере отклонен. Разрешите доступ к камере в системных настройках устройства для сканирования QR-кода.";
           return;
         }
-      } catch (permErr) {
-        const msg = String(permErr || "");
-        if (/not implemented|not supported|unknown command|not found/i.test(msg)) {
-          scannerAvailable = false;
-        } else {
-          console.warn("Could not check/request barcode scanner permissions:", permErr);
+      } catch (error) {
+        qrImportError = String(error);
+        return;
+      }
+    }
+
+    try {
+      let scannerAvailable = true;
+      if (!isAndroid) {
+        try {
+          let perm = await checkPermissions();
+          if (perm !== "granted") {
+            perm = await requestPermissions();
+          }
+          if (perm !== "granted") {
+            qrImportError = "Доступ к камере отклонен. Разрешите доступ к камере в системных настройках устройства для сканирования QR-кода.";
+            return;
+          }
+        } catch (permErr) {
+          const msg = String(permErr || "");
+          if (/not implemented|not supported|unknown command|not found/i.test(msg)) {
+            scannerAvailable = false;
+          } else {
+            console.warn("Could not check/request barcode scanner permissions:", permErr);
+          }
         }
       }
 

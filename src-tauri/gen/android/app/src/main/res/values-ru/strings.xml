@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="call_notification_text">Идёт голосовой звонок</string>
+    <string name="call_notification_channel">Активные звонки</string>
+    <string name="call_notification_channel_description">Показывает статус текущего голосового звонка</string>
+</resources>

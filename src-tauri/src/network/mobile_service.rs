@@ -136,68 +136,40 @@ fn call_activity_bool_method(method_name: &str) -> bool {
 }
 
 #[cfg(target_os = "android")]
-pub fn set_foreground_call_service(active: bool, title: &str, text: &str) {
+pub fn set_foreground_call_service(active: bool, title: Option<&str>, text: Option<&str>) {
+    use jni::objects::{JObject, JValue};
+
     tracing::debug!(active, "Updating the Android call foreground service");
     with_android_activity("CallService", |env, activity| {
-        if active {
-            let j_title = match env.new_string(title) {
-                Ok(s) => {
-                    if clear_jni_exception(env) {
-                        tracing::warn!("JNI exception creating title string");
-                        return None;
-                    }
-                    s
-                }
-                Err(e) => {
-                    let _ = clear_jni_exception(env);
-                    tracing::warn!("Failed to create JNI title string: {e:?}");
-                    return None;
-                }
-            };
-
-            let j_text = match env.new_string(text) {
-                Ok(s) => {
-                    if clear_jni_exception(env) {
-                        tracing::warn!("JNI exception creating text string");
-                        return None;
-                    }
-                    s
-                }
-                Err(e) => {
-                    let _ = clear_jni_exception(env);
-                    tracing::warn!("Failed to create JNI text string: {e:?}");
-                    return None;
-                }
-            };
-
-            let res = env.call_method(
+        let result = (|| -> jni::errors::Result<()> {
+            if !active {
+                env.call_method(activity, "stopCallService", "()V", &[])?;
+                return Ok(());
+            }
+            let title = title.map(|value| env.new_string(value)).transpose()?
+                .map(JObject::from).unwrap_or_else(|| JObject::null());
+            let text = text.map(|value| env.new_string(value)).transpose()?
+                .map(JObject::from).unwrap_or_else(|| JObject::null());
+            env.call_method(
                 activity,
                 "startCallService",
                 "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[
-                    jni::objects::JValue::Object(&j_title),
-                    jni::objects::JValue::Object(&j_text),
-                ],
-            );
-            if clear_jni_exception(env) || res.is_err() {
-                if let Err(e) = res {
-                    tracing::warn!("Failed to call MainActivity.startCallService: {e:?}");
-                }
-            }
-        } else {
-            let res = env.call_method(activity, "stopCallService", "()V", &[]);
-            if clear_jni_exception(env) || res.is_err() {
-                if let Err(e) = res {
-                    tracing::warn!("Failed to call MainActivity.stopCallService: {e:?}");
-                }
-            }
+                &[JValue::Object(&title), JValue::Object(&text)],
+            )?;
+            Ok(())
+        })();
+        let had_exception = clear_jni_exception(env);
+        if let Err(error) = result {
+            tracing::warn!(%error, active, "Could not update the Android call service");
+        } else if had_exception {
+            tracing::warn!(active, "Android call service threw an exception");
         }
         Some(())
     });
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn set_foreground_call_service(_active: bool, _title: &str, _text: &str) {
+pub fn set_foreground_call_service(_active: bool, _title: Option<&str>, _text: Option<&str>) {
     // No-op on desktop platforms
 }
 

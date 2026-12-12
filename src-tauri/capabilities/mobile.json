@@ -5,6 +5,7 @@
   "windows": ["main"],
   "platforms": ["android", "iOS"],
   "permissions": [
-    "barcode-scanner:default"
+    "barcode-scanner:default",
+    "allow-request-android-camera-permission"
   ]
 }

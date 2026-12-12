@@ -25,97 +25,81 @@ class CallService : Service() {
         const val CHANNEL_ID = "voxp2p_active_call_channel"
         const val NOTIFICATION_ID = 4040
 
-        private var wakeLock: PowerManager.WakeLock? = null
-
         @JvmStatic
-        fun startService(context: Context, title: String, text: String) {
+        fun startService(context: Context, title: String?, text: String?): Boolean {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val hasMicPermission = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.RECORD_AUDIO
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (!hasMicPermission) {
-                        Log.w(TAG, "[VoxP2P] CallService.startService skipped: RECORD_AUDIO not granted")
-                        return
-                    }
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    Log.w(TAG, "Cannot start the call service without microphone permission")
+                    return false
                 }
-                Log.i(TAG, "[VoxP2P] CallService.startService(title=$title)")
                 val intent = Intent(context, CallService::class.java).apply {
                     action = ACTION_START
                     putExtra("title", title)
                     putExtra("text", text)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
+                context.startForegroundService(intent)
+                return true
             } catch (e: Exception) {
-                Log.e(TAG, "[VoxP2P] CallService.startService failed", e)
+                Log.e(TAG, "Could not start the call service", e)
+                return false
             }
         }
 
         @JvmStatic
         fun stopService(context: Context) {
+            val intent = Intent(context, CallService::class.java).apply { action = ACTION_STOP }
             try {
-                Log.i(TAG, "[VoxP2P] CallService.stopService")
-                val intent = Intent(context, CallService::class.java)
-                context.stopService(intent)
-            } catch (e: Exception) {
-                Log.e(TAG, "[VoxP2P] CallService.stopService failed", e)
+                context.startService(intent)
+            } catch (e: IllegalStateException) {
+                // Android can block delivering a start command from the background.
+                // Stopping the service directly still runs its onDestroy cleanup.
+                try {
+                    context.stopService(intent)
+                } catch (error: SecurityException) {
+                    Log.e(TAG, "Could not stop the call service", error)
+                }
+            } catch (e: SecurityException) {
+                Log.e(TAG, "Could not send the stop command to the call service", e)
             }
         }
     }
 
+    private var wakeLock: PowerManager.WakeLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            Log.i(TAG, "[VoxP2P] CallService.onStartCommand: ACTION_STOP")
-            releaseWakeLock()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        if (intent?.action != ACTION_START) {
+            if (stopSelfResult(startId)) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
+                releaseWakeLock()
             }
-            stopSelf()
             return START_NOT_STICKY
         }
 
-        val title = intent?.getStringExtra("title") ?: "VoxP2P"
-        val text = intent?.getStringExtra("text") ?: "Активный защищенный звонок"
-        Log.i(TAG, "[VoxP2P] CallService.onStartCommand: starting foreground (title=$title)")
-
-        createNotificationChannel()
-        val notification = buildNotification(title, text)
-
-        acquireWakeLock()
-
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
+            createNotificationChannel()
+            val notification = buildNotification(
+                intent.getStringExtra("title") ?: getString(R.string.call_notification_title),
+                intent.getStringExtra("text") ?: getString(R.string.call_notification_text)
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (e: SecurityException) {
-            Log.e(TAG, "[VoxP2P] CallService.startForeground SecurityException", e)
-            releaseWakeLock()
-            stopSelf()
-            return START_NOT_STICKY
+            acquireWakeLock()
         } catch (e: Exception) {
-            Log.e(TAG, "[VoxP2P] CallService.startForeground failed", e)
-            releaseWakeLock()
-            stopSelf()
-            return START_NOT_STICKY
+            Log.e(TAG, "Could not promote the call service to the foreground", e)
+            if (stopSelfResult(startId)) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                releaseWakeLock()
+            }
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun acquireWakeLock() {
@@ -130,7 +114,7 @@ class CallService : Service() {
                     acquire(4 * 60 * 60 * 1000L) // 4 hours maximum timeout
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.w(TAG, "Could not acquire the call wake lock", e)
             }
         }
     }
@@ -143,24 +127,22 @@ class CallService : Service() {
                 }
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.w(TAG, "Could not release the call wake lock", e)
         }
         wakeLock = null
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "VoxP2P Active Call",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Shows persistent status during active VoxP2P voice calls"
-                setShowBadge(false)
-            }
-            manager?.createNotificationChannel(channel)
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.call_notification_channel),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.call_notification_channel_description)
+            setShowBadge(false)
         }
+        manager?.createNotificationChannel(channel)
     }
 
     private fun buildNotification(title: String, text: String): Notification {
@@ -186,7 +168,7 @@ class CallService : Service() {
     }
 
     override fun onDestroy() {
-        Log.i(TAG, "[VoxP2P] CallService.onDestroy")
+        stopForeground(STOP_FOREGROUND_REMOVE)
         releaseWakeLock()
         super.onDestroy()
     }

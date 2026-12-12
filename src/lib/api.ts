@@ -334,6 +334,10 @@ export const api = {
   },
 
   async requestCameraPermission(): Promise<boolean> {
+    if (typeof navigator !== "undefined" && /android/i.test(navigator.userAgent)) {
+      return await invoke<boolean>("request_android_camera_permission");
+    }
+
     try {
       const { checkPermissions, requestPermissions } = await import("@tauri-apps/plugin-barcode-scanner");
       let perm = await checkPermissions();
