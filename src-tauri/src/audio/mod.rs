@@ -2,10 +2,13 @@ pub mod capture;
 pub mod codec;
 pub mod mixer;
 pub mod playback;
+mod resample;
+mod stream;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 pub use capture::*;
 pub use codec::*;
@@ -39,6 +42,7 @@ pub struct AudioManager {
     local_level_callback: Option<Arc<dyn Fn(f32, f32) + Send + Sync>>,
     app_handle: Option<tauri::AppHandle>,
     is_running: Arc<AtomicBool>,
+    recovery_generation: AtomicU64,
     levels_cancel: Arc<AtomicBool>,
     is_mic_test_active: Arc<AtomicBool>,
     is_meter_active: Arc<AtomicBool>,
@@ -91,6 +95,7 @@ impl AudioManager {
             local_level_callback: local_level_cb,
             app_handle,
             is_running: Arc::new(AtomicBool::new(false)),
+            recovery_generation: AtomicU64::new(0),
             levels_cancel: Arc::new(AtomicBool::new(false)),
             is_mic_test_active: Arc::new(AtomicBool::new(false)),
             is_meter_active: Arc::new(AtomicBool::new(false)),
@@ -119,77 +124,78 @@ impl AudioManager {
         }
     }
 
-    /// Starts both capture and playback streams, and launches the 50ms throttled levels task.
+    /// Starts capture and playback, stream recovery, and audio level reporting.
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         if self.is_running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        eprintln!("[VoxP2P] Starting AudioManager");
-
-        // Attempt to start hardware capture if an input device exists
-        if let Ok(mut cap) = self.capture.lock() {
-            if let Err(e) = cap.start(None) {
-                eprintln!("[VoxP2P] Audio capture initial start skipped/failed: {e}");
-            } else {
-                eprintln!("[VoxP2P] Audio capture stream started");
-            }
+        let generation = self.recovery_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        for error in self.recover_streams(false, generation).into_iter().flatten() {
+            eprintln!("[VoxP2P] Audio startup: {error}");
         }
 
-        // Attempt to start hardware playback if an output device exists
-        if let Ok(mut play) = self.playback.lock() {
-            if let Err(e) = play.start(None) {
-                eprintln!("[VoxP2P] Audio playback initial start skipped/failed: {e}");
-            } else {
-                eprintln!("[VoxP2P] Audio playback stream started");
-            }
-        }
-
-        // Launch throttled 50ms volume levels emission task
         self.levels_cancel.store(false, Ordering::Release);
         self.spawn_levels_task();
         self.spawn_local_level_task();
-
+        self.spawn_stream_recovery(generation);
         Ok(())
     }
 
-    /// Safely starts or restarts capture/playback streams if they are not currently running
-    /// (e.g., after Android runtime RECORD_AUDIO permission is granted post-startup).
+    /// Retries unavailable streams, including after Android grants microphone permission.
     pub fn ensure_streams_started(self: &Arc<Self>) -> Result<(), String> {
         if !self.is_running.load(Ordering::Acquire) {
             return self.start();
         }
 
-        if let Ok(mut cap) = self.capture.lock() {
-            if !cap.is_running() {
-                let dev = cap
-                    .config
-                    .read()
-                    .ok()
-                    .and_then(|c| c.device_id.clone());
-                if let Err(e) = cap.start(dev.as_deref()) {
-                    eprintln!("[VoxP2P] Audio capture reinit skipped/failed: {e}");
-                } else {
-                    eprintln!("[VoxP2P] Audio capture stream reinitialized");
-                }
-            }
+        let generation = self.recovery_generation.load(Ordering::Acquire);
+        for error in self.recover_streams(false, generation).into_iter().flatten() {
+            eprintln!("[VoxP2P] Audio restart: {error}");
         }
-
-        if let Ok(mut play) = self.playback.lock() {
-            if !play.is_running() {
-                let dev = play
-                    .config
-                    .read()
-                    .ok()
-                    .and_then(|c| c.device_id.clone());
-                if let Err(e) = play.start(dev.as_deref()) {
-                    eprintln!("[VoxP2P] Audio playback reinit skipped/failed: {e}");
-                } else {
-                    eprintln!("[VoxP2P] Audio playback stream reinitialized");
-                }
-            }
-        }
-
         Ok(())
+    }
+
+    fn recover_streams(&self, check_device: bool, generation: u64) -> [Option<String>; 2] {
+        let active = || self.is_running.load(Ordering::Acquire)
+            && self.recovery_generation.load(Ordering::Acquire) == generation;
+        let capture_error = self.capture.lock().ok().and_then(|mut capture| {
+            active().then(|| capture.recover_stream(check_device).err()).flatten()
+        });
+        let playback_error = self.playback.lock().ok().and_then(|mut playback| {
+            active().then(|| playback.recover_stream(check_device).err()).flatten()
+        });
+        [capture_error, playback_error]
+    }
+
+    fn spawn_stream_recovery(self: &Arc<Self>, generation: u64) {
+        let manager = Arc::downgrade(self);
+        let task = async move {
+            let mut last_errors = [None, None];
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let Some(manager) = manager.upgrade() else { break };
+                if !manager.is_running.load(Ordering::Acquire)
+                    || manager.recovery_generation.load(Ordering::Acquire) != generation
+                {
+                    break;
+                }
+                let Ok(errors) = tokio::task::spawn_blocking(move || manager.recover_streams(true, generation)).await else {
+                    break;
+                };
+                for (previous, current) in last_errors.iter_mut().zip(errors) {
+                    if *previous != current {
+                        if let Some(error) = &current {
+                            eprintln!("[VoxP2P] Audio recovery: {error}");
+                        }
+                        *previous = current;
+                    }
+                }
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(task);
+        } else {
+            tauri::async_runtime::spawn(task);
+        }
     }
 
     /// Spawns background Tokio task that samples RMS volume levels every 50ms and emits `audio://levels`.
@@ -312,8 +318,10 @@ impl AudioManager {
         if let Ok(mut conf) = cap.config.write() {
             conf.device_id = name.map(|s| s.to_string());
         }
-        cap.stop();
-        cap.start(name)
+        if self.is_running.load(Ordering::Acquire) {
+            cap.start(name)?;
+        }
+        Ok(())
     }
 
     pub fn set_output_device(&self, name: Option<&str>) -> Result<(), String> {
@@ -324,8 +332,10 @@ impl AudioManager {
         if let Ok(mut conf) = play.config.write() {
             conf.device_id = name.map(|s| s.to_string());
         }
-        play.stop();
-        play.start(name)
+        if self.is_running.load(Ordering::Acquire) {
+            play.start(name)?;
+        }
+        Ok(())
     }
 
     pub fn set_mute(&self, muted: bool) {
@@ -405,13 +415,13 @@ impl AudioManager {
         if let Ok(mut cap) = self.capture.lock() {
             cap.set_mic_test(enabled);
             if enabled && !cap.is_running() {
-                let _ = cap.start(None);
+                let _ = cap.recover_stream(false);
             }
         }
         if enabled {
             if let Ok(mut play) = self.playback.lock() {
                 if !play.is_running() {
-                    let _ = play.start(None);
+                    let _ = play.recover_stream(false);
                 }
             }
         }
@@ -427,7 +437,7 @@ impl AudioManager {
         if active {
             if let Ok(mut cap) = self.capture.lock() {
                 if !cap.is_running() {
-                    let _ = cap.start(None);
+                    let _ = cap.recover_stream(false);
                 }
             }
         }

@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use super::capture::AudioDeviceInfo;
 use super::mixer::AudioMixer;
+use super::codec::OPUS_SAMPLE_RATE;
+use super::resample::MonoResampler;
+use super::stream::{Direction, device_changed, needs_restart, select_device};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +77,7 @@ pub struct AudioPlaybackPipeline {
     pub mixer: Arc<AudioMixer>,
     is_running: Arc<AtomicBool>,
     stream: Option<cpal::Stream>,
+    active_device: Option<cpal::DeviceId>,
 }
 
 impl AudioPlaybackPipeline {
@@ -83,6 +87,7 @@ impl AudioPlaybackPipeline {
             mixer,
             is_running: Arc::new(AtomicBool::new(false)),
             stream: None,
+            active_device: None,
         }
     }
 
@@ -112,103 +117,99 @@ impl AudioPlaybackPipeline {
 
     /// Starts playback stream on the specified output device (or system default).
     pub fn start(&mut self, device_name: Option<&str>) -> Result<(), String> {
-        let host = cpal::default_host();
-        let device = if let Some(name) = device_name {
-            host.output_devices()
-                .map_err(|e| e.to_string())?
-                .find(|d| {
-                    d.description()
-                        .map(|desc| desc.name() == name)
-                        .unwrap_or(false)
-                })
-                .or_else(|| host.default_output_device())
-                .ok_or_else(|| format!("Output device '{name}' not found"))?
-        } else {
-            host.default_output_device()
-                .ok_or_else(|| "No default output device available".to_string())?
-        };
-
-        let default_config = device
-            .default_output_config()
-            .map_err(|e| format!("Failed to get default output config: {e}"))?;
-
-        let channels = default_config.channels() as usize;
-        let mixer_clone = self.mixer.clone();
-        let err_fn = |err| eprintln!("Audio playback stream error: {err}");
-
+        self.stop();
+        let device = select_device(Direction::Output, device_name)?;
+        let default_config = device.default_output_config()
+            .map_err(|error| format!("Failed to get default output config: {error}"))?;
+        let running = Arc::new(AtomicBool::new(true));
+        let format = default_config.sample_format();
         let stream_config: cpal::StreamConfig = default_config.into();
-        let stream = match default_config.sample_format() {
-            cpal::SampleFormat::F32 => device
-                .build_output_stream(
-                    stream_config,
-                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        Self::render_samples(data, channels, &mixer_clone);
-                    },
-                    err_fn,
-                    None,
-                )
-                .map_err(|e| format!("Failed to build f32 playback stream: {e}"))?,
-            cpal::SampleFormat::I16 => {
-                let mut scratch_f32 = Vec::new();
-                device
-                    .build_output_stream(
-                        stream_config,
-                        move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                            scratch_f32.resize(data.len(), 0.0);
-                            Self::render_samples(&mut scratch_f32, channels, &mixer_clone);
-                            for (i, &sample) in scratch_f32.iter().enumerate() {
-                                data[i] = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-                            }
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| format!("Failed to build i16 playback stream: {e}"))?
-            }
-            other => return Err(format!("Unsupported playback sample format: {other:?}")),
-        };
-
-        stream
-            .play()
-            .map_err(|e| format!("Failed to start playback stream: {e}"))?;
-
+        let stream = match format {
+            cpal::SampleFormat::F32 => self.build_stream::<f32>(&device, stream_config, &running),
+            cpal::SampleFormat::I16 => self.build_stream::<i16>(&device, stream_config, &running),
+            cpal::SampleFormat::U16 => self.build_stream::<u16>(&device, stream_config, &running),
+            cpal::SampleFormat::I32 => self.build_stream::<i32>(&device, stream_config, &running),
+            other => Err(format!("Unsupported playback sample format: {other:?}")),
+        }?;
+        stream.play().map_err(|error| format!("Failed to start playback stream: {error}"))?;
+        self.active_device = device.id().ok();
+        self.is_running = running;
         self.stream = Some(stream);
-        self.is_running.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// Pulls mixed PCM samples from AudioMixer and maps them to output channels.
-    fn render_samples(data: &mut [f32], channels: usize, mixer: &Arc<AudioMixer>) {
-        if channels == 0 || data.len() < channels {
-            data.fill(0.0);
-            return;
+    fn build_stream<T>(
+        &self, device: &cpal::Device, config: cpal::StreamConfig, running: &Arc<AtomicBool>,
+    ) -> Result<cpal::Stream, String>
+    where
+        T: cpal::SizedSample + cpal::FromSample<f32>,
+    {
+        let channels = usize::from(config.channels);
+        if channels == 0 {
+            return Err("Output device reports zero channels".to_string());
         }
-
-        let frame_count = data.len() / channels;
-        let mut mono_buffer = vec![0.0f32; frame_count];
+        let mut resampler = MonoResampler::new(OPUS_SAMPLE_RATE, config.sample_rate.into())?;
+        let mixer = self.mixer.clone();
         let mut peer_levels = HashMap::new();
-
-        mixer.mix_output(&mut mono_buffer, &mut peer_levels);
-
-        if channels == 1 {
-            data.copy_from_slice(&mono_buffer);
-        } else if channels == 2 {
-            for (i, &s) in mono_buffer.iter().enumerate() {
-                data[2 * i] = s;
-                data[2 * i + 1] = s;
-            }
-        } else {
-            for (i, &s) in mono_buffer.iter().enumerate() {
-                for ch in 0..channels {
-                    data[i * channels + ch] = s;
+        let mut cursor = 0;
+        let mut was_deafened = false;
+        let callback_running = running.clone();
+        let error_running = running.clone();
+        device.build_output_stream(
+            config,
+            move |data: &mut [T], _| {
+                if !callback_running.load(Ordering::Acquire) {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
                 }
-            }
+                let deafened = mixer.is_deafened();
+                if deafened != was_deafened {
+                    resampler.reset();
+                    cursor = 0;
+                    was_deafened = deafened;
+                }
+                let mut frames = data.chunks_exact_mut(channels);
+                for frame in frames.by_ref() {
+                    while cursor == resampler.converted().len() {
+                        peer_levels.clear();
+                        mixer.mix_output(&mut resampler.input, &mut peer_levels);
+                        if resampler.process().is_err() {
+                            callback_running.store(false, Ordering::Release);
+                            data.fill(T::EQUILIBRIUM);
+                            return;
+                        }
+                        cursor = 0;
+                    }
+                    let sample = if deafened { 0.0 } else { resampler.converted()[cursor] };
+                    // CPAL integer conversions use the half-open normalized PCM range.
+                    frame.fill(T::from_sample(sample.clamp(-1.0, 1.0 - f32::EPSILON / 2.0)));
+                    cursor += 1;
+                }
+                frames.into_remainder().fill(T::EQUILIBRIUM);
+            },
+            move |error| {
+                if needs_restart(error.kind()) && error_running.swap(false, Ordering::AcqRel) {
+                    eprintln!("Audio playback stream error: {error}");
+                }
+            },
+            None,
+        ).map_err(|error| format!("Failed to build playback stream: {error}"))
+    }
+
+    pub(super) fn recover_stream(&mut self, check_device: bool) -> Result<(), String> {
+        let name = self.config.read().map_err(|err| err.to_string())?.device_id.clone();
+        if !self.is_running()
+            || (check_device && device_changed(Direction::Output, name.as_deref(), self.active_device.as_ref()))
+        {
+            self.start(name.as_deref())?;
         }
+        Ok(())
     }
 
     pub fn stop(&mut self) {
-        self.stream = None;
         self.is_running.store(false, Ordering::Release);
+        self.stream = None;
+        self.active_device = None;
     }
 }
 

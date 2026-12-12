@@ -5378,6 +5378,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rubato"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5258099699851cfd0082aeb645feb9c084d9a5e1f1b8d5372086b989fc5e56a1"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7333,6 +7343,7 @@ dependencies = [
  "nnnoiseless",
  "qrcode",
  "ringbuf",
+ "rubato",
  "rusqlite",
  "serde",
  "serde_json",

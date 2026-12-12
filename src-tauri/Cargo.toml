@@ -40,6 +40,7 @@ cpal = "0.18"
 nnnoiseless = "0.5"
 audiopus = "0.3.0-rc.0"
 ringbuf = "0.6"
+rubato = { version = "0.16.2", default-features = false }
 
 # Storage
 rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }

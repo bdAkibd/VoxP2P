@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::codec::{AudioEncoder, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
 use super::mixer::compute_rms_level;
+use super::resample::MonoResampler;
+use super::stream::{Direction, device_changed, needs_restart, select_device};
 
 pub const RNNOISE_CHUNK_SAMPLES: usize = 480; // 10ms at 48kHz
 pub const VAD_HANGOVER_FRAMES: u32 = 10; // 200ms hangover after speech stops
@@ -49,7 +51,7 @@ fn is_speech(vad_prob: f32, rms: f32, threshold: f32, rnnoise_enabled: bool) -> 
     if rnnoise_enabled {
         vad_prob >= threshold
     } else {
-        rms >= threshold * 0.1
+        rms >= (threshold * 0.1).max(0.001)
     }
 }
 
@@ -146,6 +148,7 @@ pub struct AudioCapturePipeline {
     loopback_sender: Arc<RwLock<Option<AudioLoopbackSender>>>,
     local_node_id: Arc<RwLock<String>>,
     stream: Option<cpal::Stream>,
+    active_device: Option<cpal::DeviceId>,
 }
 
 
@@ -176,6 +179,7 @@ impl AudioCapturePipeline {
             loopback_sender: Arc::new(RwLock::new(None)),
             local_node_id: Arc::new(RwLock::new("local_node".to_string())),
             stream: None,
+            active_device: None,
         }
     }
 
@@ -340,159 +344,99 @@ impl AudioCapturePipeline {
 
     /// Starts microphone capture from the chosen device (or system default).
     pub fn start(&mut self, device_name: Option<&str>) -> Result<(), String> {
-        let host = cpal::default_host();
-        let device = if let Some(name) = device_name {
-            host.input_devices()
-                .map_err(|e| e.to_string())?
-                .find(|d| {
-                    d.description()
-                        .map(|desc| desc.name() == name)
-                        .unwrap_or(false)
-                })
-                .or_else(|| host.default_input_device())
-                .ok_or_else(|| format!("Input device '{name}' not found"))?
-        } else {
-            host.default_input_device()
-                .ok_or_else(|| "No default input device available".to_string())?
-        };
-
-        let default_config = device
-            .default_input_config()
-            .map_err(|e| format!("Failed to get default input config: {e}"))?;
-
-        let channels = default_config.channels() as usize;
-        let sample_rate: u32 = default_config.sample_rate().into();
-
-        let pipeline_ref = Arc::new(self.clone_dsp_handles());
-
-        // Internal buffer to accumulate incoming samples
-        let sample_fifo = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
-            OPUS_FRAME_SAMPLES * 4,
-        )));
-        let fifo_clone = sample_fifo.clone();
-
-        let err_fn = |err| eprintln!("Microphone capture stream error: {err}");
-
+        self.stop();
+        let device = select_device(Direction::Input, device_name)?;
+        let default_config = device.default_input_config()
+            .map_err(|error| format!("Failed to get default input config: {error}"))?;
+        let running = Arc::new(AtomicBool::new(true));
+        let format = default_config.sample_format();
         let stream_config: cpal::StreamConfig = default_config.into();
-        let stream = match default_config.sample_format() {
-            cpal::SampleFormat::F32 => {
-                let p_ref = pipeline_ref.clone();
-                device
-                    .build_input_stream(
-                        stream_config,
-                        move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                            Self::handle_raw_samples(
-                                data,
-                                channels,
-                                sample_rate,
-                                &fifo_clone,
-                                &p_ref,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| format!("Failed to build f32 input stream: {e}"))?
-            }
-            cpal::SampleFormat::I16 => {
-                let p_ref = pipeline_ref.clone();
-                device
-                    .build_input_stream(
-                        stream_config,
-                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                            let f32_samples: Vec<f32> =
-                                data.iter().map(|&s| s as f32 / 32768.0).collect();
-                            Self::handle_raw_samples(
-                                &f32_samples,
-                                channels,
-                                sample_rate,
-                                &fifo_clone,
-                                &p_ref,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| format!("Failed to build i16 input stream: {e}"))?
-            }
-            other => return Err(format!("Unsupported audio sample format: {other:?}")),
-        };
-
-
-        stream
-            .play()
-            .map_err(|e| format!("Failed to start input stream: {e}"))?;
-
+        let stream = match format {
+            cpal::SampleFormat::F32 => self.build_stream::<f32>(&device, stream_config, &running),
+            cpal::SampleFormat::I16 => self.build_stream::<i16>(&device, stream_config, &running),
+            cpal::SampleFormat::U16 => self.build_stream::<u16>(&device, stream_config, &running),
+            cpal::SampleFormat::I32 => self.build_stream::<i32>(&device, stream_config, &running),
+            other => Err(format!("Unsupported audio sample format: {other:?}")),
+        }?;
+        stream.play().map_err(|error| format!("Failed to start input stream: {error}"))?;
+        self.active_device = device.id().ok();
+        self.is_running = running;
         self.stream = Some(stream);
-        self.is_running.store(true, Ordering::Release);
         Ok(())
     }
 
-
-    /// Converts incoming multi-channel samples to 48kHz mono and triggers DSP when 960 samples accumulate.
-    fn handle_raw_samples(
-        data: &[f32],
-        channels: usize,
-        src_rate: u32,
-        fifo: &Arc<Mutex<Vec<f32>>>,
-        dsp: &DspHandles,
-    ) {
-        if channels == 0 || data.len() < channels {
-            return;
+    fn build_stream<T>(
+        &self, device: &cpal::Device, config: cpal::StreamConfig, running: &Arc<AtomicBool>,
+    ) -> Result<cpal::Stream, String>
+    where
+        T: cpal::SizedSample,
+        f32: cpal::FromSample<T>,
+    {
+        let channels = usize::from(config.channels);
+        if channels == 0 {
+            return Err("Input device reports zero channels".to_string());
         }
+        let mut resampler = MonoResampler::new(config.sample_rate.into(), OPUS_SAMPLE_RATE)?;
+        let dsp = self.clone_dsp_handles();
+        let mut input_cursor = 0;
+        let mut frame_cursor = 0;
+        let mut opus_frame = [0.0; OPUS_FRAME_SAMPLES];
+        let callback_running = running.clone();
+        let error_running = running.clone();
+        device.build_input_stream(
+            config,
+            move |data: &[T], _| {
+                use cpal::Sample;
+                if !callback_running.load(Ordering::Acquire) {
+                    return;
+                }
+                for frame in data.chunks_exact(channels) {
+                    let sum: f32 = frame.iter().map(|sample| f32::from_sample(*sample)).sum();
+                    resampler.input[input_cursor] = sum / channels as f32;
+                    input_cursor += 1;
+                    if input_cursor < resampler.input.len() {
+                        continue;
+                    }
+                    input_cursor = 0;
+                    let Ok(converted) = resampler.process() else {
+                        callback_running.store(false, Ordering::Release);
+                        return;
+                    };
+                    for &sample in converted {
+                        opus_frame[frame_cursor] = sample;
+                        frame_cursor += 1;
+                        if frame_cursor == opus_frame.len() {
+                            let _ = dsp.process_frame(&opus_frame);
+                            frame_cursor = 0;
+                        }
+                    }
+                }
+            },
+            move |error| {
+                if needs_restart(error.kind()) && error_running.swap(false, Ordering::AcqRel) {
+                    eprintln!("Microphone capture stream error: {error}");
+                }
+            },
+            None,
+        ).map_err(|error| format!("Failed to build input stream: {error}"))
+    }
 
-        // Downmix multi-channel to mono
-        let mut mono_data = Vec::with_capacity(data.len() / channels);
-        for chunk in data.chunks_exact(channels) {
-            let sum: f32 = chunk.iter().sum();
-            mono_data.push(sum / channels as f32);
+    pub(super) fn recover_stream(&mut self, check_device: bool) -> Result<(), String> {
+        let name = self.config.read().map_err(|err| err.to_string())?.device_id.clone();
+        if !self.is_running()
+            || (check_device && device_changed(Direction::Input, name.as_deref(), self.active_device.as_ref()))
+        {
+            self.start(name.as_deref())?;
         }
-
-        if mono_data.is_empty() {
-            return;
-        }
-
-        // Resample to 48kHz if required
-        let resampled_mono = if src_rate == OPUS_SAMPLE_RATE {
-            mono_data
-        } else {
-            let ratio = src_rate as f64 / OPUS_SAMPLE_RATE as f64;
-            let target_len = (mono_data.len() as f64 / ratio).round() as usize;
-            let mut out = Vec::with_capacity(target_len);
-
-            for i in 0..target_len {
-                let src_idx = i as f64 * ratio;
-                let idx0 = src_idx.floor() as usize;
-                let idx1 = (idx0 + 1).min(mono_data.len() - 1);
-                let frac = (src_idx - idx0 as f64) as f32;
-
-                let s0 = mono_data[idx0];
-                let s1 = mono_data[idx1];
-                out.push(s0 + frac * (s1 - s0));
-            }
-            out
-        };
-
-        // Push to FIFO and process 960-sample chunks
-        let mut buffer = match fifo.lock() {
-            Ok(b) => b,
-            Err(_) => return,
-        };
-        buffer.extend_from_slice(&resampled_mono);
-
-        while buffer.len() >= OPUS_FRAME_SAMPLES {
-            let mut frame = [0.0f32; OPUS_FRAME_SAMPLES];
-            frame.copy_from_slice(&buffer[..OPUS_FRAME_SAMPLES]);
-            buffer.drain(..OPUS_FRAME_SAMPLES);
-
-            let _ = dsp.process_frame(&frame);
-        }
+        Ok(())
     }
 
     pub fn stop(&mut self) {
-        self.stream = None;
         self.is_running.store(false, Ordering::Release);
+        self.stream = None;
+        self.active_device = None;
         self.mic_level.store(f32_to_atomic(0.0), Ordering::Release);
+        self.mic_test_level.store(f32_to_atomic(0.0), Ordering::Release);
     }
 
     fn clone_dsp_handles(&self) -> DspHandles {
@@ -611,6 +555,15 @@ impl DspHandles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn energy_vad_gates_silence_and_rnnoise_uses_its_own_probability() {
+        assert!(!is_speech(1.0, 0.0, 0.0, false));
+        assert!(!is_speech(1.0, 0.01, 0.5, false));
+        assert!(is_speech(0.0, 0.1, 0.5, false));
+        assert!(!is_speech(0.1, 0.9, 0.5, true));
+        assert!(is_speech(0.8, 0.01, 0.5, true));
+    }
 
     #[test]
     fn test_list_input_devices_not_empty() {
