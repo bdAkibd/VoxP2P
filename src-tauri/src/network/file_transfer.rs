@@ -309,7 +309,7 @@ pub async fn download_avatar_blob(
                 let _ = pin_blob(&store, "avatars", tag.hash()).await;
             }
         }
-        let _ = db.handle_profile_handshake(&peer_id, "", Some(&hash_part));
+        let _ = db.background().handle_profile_handshake(&peer_id, "", Some(&hash_part)).await;
         if let Some(ref app) = *app_handle.read().await {
             use tauri::Emitter;
             let _ = app.emit("contacts://updated", ());
@@ -335,7 +335,7 @@ pub async fn download_avatar_blob(
                             }
                             let _ = tokio::fs::create_dir_all(&avatars_dir).await;
                             let _ = tokio::fs::write(&avatar_file, &downloaded).await;
-                            let _ = db.handle_profile_handshake(&peer_id, "", Some(&hash_part));
+                            let _ = db.background().handle_profile_handshake(&peer_id, "", Some(&hash_part)).await;
                             if let Some(ref app) = *app_handle.read().await {
                                 use tauri::Emitter;
                                 let _ = app.emit("contacts://updated", ());
@@ -463,11 +463,11 @@ impl DirectMessageHandler {
         payload: DmPayload,
     ) -> Option<DmPayload> {
         if !matches!(&payload, DmPayload::DeliveryAck { .. })
-            && !self.db.dm_contact_accepted(peer_id).unwrap_or(false)
+            && !self.db.background().dm_contact_accepted(peer_id).await.unwrap_or(false)
         {
             if matches!(&payload, DmPayload::DirectMessage { .. } | DmPayload::DirectCallRing { .. }
                 | DmPayload::OutboxOperation { operation: DmOperation::Ring { .. }, .. })
-                && self.db.record_dm_contact_request(peer_id).unwrap_or(false)
+                && self.db.background().record_dm_contact_request(peer_id).await.unwrap_or(false)
                 && let Some(app) = &*self.app_handle.read().await
             {
                 use tauri::Emitter;
@@ -482,7 +482,7 @@ impl DirectMessageHandler {
                 message.chat_id = peer_id.to_string();
                 message.delivered = 1;
 
-                let inserted = self.db.receive_dm_message(&message).ok()??;
+                let inserted = self.db.background().receive_dm_message(&message).await.ok()??;
 
                 // Peer is confirmed online: reset backoff and wake outbox flush immediately
                 reset_peer_backoff(&self.peer_backoff, peer_id).await;
@@ -507,18 +507,8 @@ impl DirectMessageHandler {
                 })
             }
             DmPayload::DeliveryAck { message_id } => {
-                let local_id = self.local_node_id.read().await;
-                let addressed_to_peer = matches!(
-                    self.db.get_message(&message_id),
-                    Ok(Some(ref m)) if m.chat_id == peer_id && m.sender_id == *local_id
-                );
-                drop(local_id);
-                if !addressed_to_peer {
-                    eprintln!("[DM] Ignoring DeliveryAck {message_id} from {peer_id}: not addressed to this peer");
-                    return None;
-                }
-                if let Err(e) = self.db.mark_message_delivered(&message_id) {
-                    eprintln!("[DM] Failed to mark message {message_id} delivered: {e}");
+                let local_id = self.local_node_id.read().await.clone();
+                if !self.db.background().mark_outgoing_dm_delivered(&message_id, peer_id, &local_id).await.ok()? {
                     return None;
                 }
                 self.outbox_notify.notify_one();
@@ -551,14 +541,14 @@ impl DirectMessageHandler {
                 reset_peer_backoff(&self.peer_backoff, peer_id).await;
                 self.outbox_notify.notify_one();
 
-                let _ = self.db.handle_profile_handshake(
+                let _ = self.db.background().handle_profile_handshake(
                     peer_id,
                     &nickname,
                     avatar_hash.as_deref(),
-                );
+                ).await;
 
                 // Reply with our own ProfileHandshake on the same bi-stream
-                let reply = if let Ok(Some(local_profile)) = self.db.get_local_profile() {
+                let reply = if let Ok(Some(local_profile)) = self.db.background().get_local_profile().await {
                     Some(DmPayload::ProfileHandshake {
                         node_id: Some(local_profile.node_id),
                         nickname: local_profile.nickname,
@@ -638,7 +628,7 @@ impl DirectMessageHandler {
                         return None;
                     }
                 }
-                match self.db.receive_dm_operation(peer_id, &operation_id, &operation).ok()? {
+                match self.db.background().receive_dm_operation(peer_id, &operation_id, &operation).await.ok()? {
                     IncomingOperation::Unauthorized => return None,
                     IncomingOperation::AlreadyHandled => {}
                     IncomingOperation::Applied => {
@@ -667,9 +657,11 @@ impl DirectMessageHandler {
                 message_id,
                 new_content,
             } => {
-                if let Some(msg) = self.db.get_message(&message_id).ok()? {
+                if let Some(msg) = self.db.background().get_message(&message_id).await.ok()? {
                     if msg.sender_id == peer_id && msg.chat_id == peer_id {
-                        self.db.edit_message(&message_id, &new_content).ok()?;
+                        if !self.db.background().edit_authored_message(&message_id, peer_id, peer_id, &new_content).await.ok()? {
+                            return None;
+                        }
                         if let Some(ref app) = *self.app_handle.read().await {
                             use tauri::Emitter;
                             let _ = app.emit(
@@ -693,9 +685,11 @@ impl DirectMessageHandler {
                 Some(DmPayload::DeliveryAck { message_id })
             }
             DmPayload::MessageDeleted { message_id } => {
-                if let Some(msg) = self.db.get_message(&message_id).ok()? {
+                if let Some(msg) = self.db.background().get_message(&message_id).await.ok()? {
                     if msg.sender_id == peer_id && msg.chat_id == peer_id {
-                        self.db.delete_message(&message_id).ok()?;
+                        if !self.db.background().delete_authored_message(&message_id, peer_id, peer_id).await.ok()? {
+                            return Some(DmPayload::DeliveryAck { message_id });
+                        }
                         if let Some(ref app) = *self.app_handle.read().await {
                             use tauri::Emitter;
                             let _ = app.emit(
@@ -1034,7 +1028,7 @@ impl FileTransferManager {
         };
 
         // Save in local SQLite DB
-        self.db.insert_message(&msg).map_err(|error| error.to_string())?;
+        self.db.background().insert_message(&msg).await.map_err(|error| error.to_string())?;
 
         // If registered, invoke chat callback
         if let Some(ref cb) = self.chat_cb {
@@ -1092,7 +1086,7 @@ impl FileTransferManager {
             return Err("DM frame exceeds the 256 KiB limit".to_string());
         }
         // An explicitly initiated conversation can receive a reply.
-        if self.db.accept_dm_contact(recipient_node_id).map_err(|e| e.to_string())?
+        if self.db.background().accept_dm_contact(recipient_node_id).await.map_err(|e| e.to_string())?
             && let Some(app) = &*self.app_handle.read().await
         {
             use tauri::Emitter;
@@ -1100,7 +1094,7 @@ impl FileTransferManager {
             let _ = app.emit("contacts://updated", ());
         }
         // Insert into SQLite with delivered = 0
-        self.db.insert_message(&msg).map_err(|e| e.to_string())?;
+        self.db.background().insert_message(&msg).await.map_err(|e| e.to_string())?;
 
         if let Some(ref cb) = self.chat_cb {
             cb(&msg);
@@ -1166,7 +1160,7 @@ impl FileTransferManager {
     }
 
     async fn send_profile_handshake_on_conn(&self, conn: &Connection) {
-        let Ok(Some(local_profile)) = self.db.get_local_profile() else {
+        let Ok(Some(local_profile)) = self.db.background().get_local_profile().await else {
             return;
         };
         let remote_nid = conn.remote_id().to_string();
@@ -1199,11 +1193,11 @@ impl FileTransferManager {
                 .map(|c| c.is_empty() || c == remote_nid)
                 .unwrap_or(true);
             if claimed_ok {
-                let _ = self.db.handle_profile_handshake(
+                let _ = self.db.background().handle_profile_handshake(
                     &remote_nid,
                     &nickname,
                     avatar_hash.as_deref(),
-                );
+                ).await;
                 if let Some(ref hash) = avatar_hash {
                     let ep = self.endpoint.clone();
                     let bs = self.blobs_store.clone();
@@ -1313,7 +1307,7 @@ impl FileTransferManager {
         if serde_json::to_vec(&payload).map_err(|error| error.to_string())?.len() > MAX_DM_FRAME_BYTES {
             return Err("DM operation exceeds the 256 KiB frame limit".to_string());
         }
-        if !self.db.queue_dm_operation(&id, peer, &author, &operation).map_err(|error| error.to_string())? {
+        if !self.db.background().queue_dm_operation(&id, peer, &author, &operation).await.map_err(|error| error.to_string())? {
             return Err("Message is no longer available to change".to_string());
         }
         self.outbox_notify.notify_one();
@@ -1330,7 +1324,7 @@ impl FileTransferManager {
         if room.is_closing() {
             return Err("The call has already ended".to_string());
         }
-        self.db.queue_dm_operation(&id, peer, &room.local_node_id, &operation)
+        self.db.background().queue_dm_operation(&id, peer, &room.local_node_id, &operation).await
             .map_err(|error| error.to_string())?;
         rings.insert(id, (Arc::downgrade(room), expires_at_ms));
         drop(rings);
@@ -1372,27 +1366,27 @@ impl FileTransferManager {
     }
 
     async fn flush_peer_item(&self, peer: &str, author: &str) -> Result<Option<bool>, String> {
-        if let Some((id, json)) = self.db.next_dm_operation(peer, author).map_err(|error| error.to_string())? {
+        if let Some((id, json)) = self.db.background().next_dm_operation(peer, author).await.map_err(|error| error.to_string())? {
             let operation: DmOperation = serde_json::from_str(&json).map_err(|error| error.to_string())?;
             if let DmOperation::Ring { expires_at_ms, .. } = &operation {
                 let active = self.live_rings.read().await.get(&id)
                     .and_then(|(room, _)| room.upgrade()).is_some_and(|room| !room.is_closing());
                 if *expires_at_ms <= outbox_now_ms() || !active {
-                    self.db.finish_dm_operation(&id).map_err(|error| error.to_string())?;
+                    self.db.background().finish_dm_operation(&id).await.map_err(|error| error.to_string())?;
                     self.live_rings.write().await.remove(&id);
                     return Ok(Some(false));
                 }
             }
             let payload = DmPayload::OutboxOperation { operation_id: id.clone(), operation };
             self.send_dm_payload(peer, payload).await?;
-            self.db.finish_dm_operation(&id).map_err(|error| error.to_string())?;
+            self.db.background().finish_dm_operation(&id).await.map_err(|error| error.to_string())?;
             self.live_rings.write().await.remove(&id);
             Ok(Some(false))
         } else {
-            let Some(message) = self.db.next_undelivered_dm(peer, author).map_err(|error| error.to_string())? else { return Ok(None) };
+            let Some(message) = self.db.background().next_undelivered_dm(peer, author).await.map_err(|error| error.to_string())? else { return Ok(None) };
             let payload = DmPayload::DirectMessage { message: message.clone() };
             self.send_dm_payload(peer, payload).await?;
-            if !self.db.mark_outgoing_dm_delivered(&message.id, peer, author).map_err(|error| error.to_string())? {
+            if !self.db.background().mark_outgoing_dm_delivered(&message.id, peer, author).await.map_err(|error| error.to_string())? {
                 return Ok(Some(false));
             }
             if let Some(app) = &*self.app_handle.read().await {
@@ -1404,7 +1398,7 @@ impl FileTransferManager {
             }
             if let Some(ref cb) = self.chat_cb {
                 // An edit may have been committed while the original message was in flight.
-                if let Ok(Some(current)) = self.db.get_message(&message.id) {
+                if let Ok(Some(current)) = self.db.background().get_message(&message.id).await {
                     cb(&current);
                 }
             }
@@ -1447,7 +1441,7 @@ impl FileTransferManager {
                     *expiry > now && room.upgrade().is_some_and(|room| !room.is_closing())
                 });
                 let author = this.local_node_id.read().await.clone();
-                let peers = match this.db.outbox_peers(&author, now) {
+                let peers = match this.db.background().outbox_peers(&author, now).await {
                     Ok(peers) => peers,
                     Err(error) => {
                         eprintln!("[DM] Could not query outbox: {error}");
@@ -1796,7 +1790,7 @@ impl FileTransferManager {
         nickname: &str,
         avatar_hash: Option<&str>,
     ) {
-        let contacts = match self.db.get_contacts() {
+        let contacts = match self.db.background().get_contacts().await {
             Ok(c) => c,
             Err(_) => return,
         };
@@ -1834,7 +1828,7 @@ impl FileTransferManager {
                                             .map(|c| c.is_empty() || c == remote_nid)
                                             .unwrap_or(true);
                                         if claimed_ok {
-                                            let _ = self_clone.db.handle_profile_handshake(&remote_nid, &nickname, avatar_hash.as_deref());
+                                            let _ = self_clone.db.background().handle_profile_handshake(&remote_nid, &nickname, avatar_hash.as_deref()).await;
                                             if let Some(ref h) = avatar_hash {
                                                 self_clone.handle_avatar_handshake(&remote_nid, h).await;
                                             }
@@ -1889,8 +1883,8 @@ impl FileTransferManager {
     /// Exports contacts and chat history into an encrypted blob in iroh-blobs,
     /// generating a pairing ticket so a mobile or second device can synchronize history.
     pub async fn sync_devices(&self) -> Result<DeviceSyncTicket, String> {
-        let contacts = self.db.get_contacts().map_err(|e| e.to_string())?;
-        let messages = self.db.get_all_messages().map_err(|e| e.to_string())?;
+        let (contacts, messages) = self.db.run(|db| Ok((db.get_contacts()?, db.get_all_messages()?)))
+            .await.map_err(|e| e.to_string())?;
         let local_id = self.local_node_id.read().await.clone();
         let exported_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1988,9 +1982,9 @@ impl FileTransferManager {
             serde_json::from_slice(&decoded).map_err(|e| format!("Failed to deserialize sync package: {e}"))?
         };
 
-        let (contacts_imported, messages_imported) = self.db
-            .import_sync_data(None, &package.contacts, &package.messages, &[])
-            .map_err(|error| error.to_string())?;
+        let (contacts_imported, messages_imported) = self.db.run(move |db| {
+            db.import_sync_data(None, &package.contacts, &package.messages, &[])
+        }).await.map_err(|error| error.to_string())?;
 
         Ok(ImportSyncResult {
             contacts_imported,

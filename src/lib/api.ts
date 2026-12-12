@@ -246,10 +246,12 @@ export const api = {
     });
   },
 
-  async getMessages(chatId: string, limit: number = 50): Promise<Message[]> {
+  async getMessages(chatId: string, limit: number = 50, beforeTimestamp?: number, beforeId?: string): Promise<Message[]> {
     return await invoke<Message[]>("get_messages", {
       chatId,
       limit,
+      beforeTimestamp,
+      beforeId,
     });
   },
 

@@ -208,26 +208,16 @@ impl SyncHostSession {
             return;
         }
 
-        let (Ok(contacts), Ok(messages), Ok(approved_contacts)) = (
-            self.db.get_contacts(), self.db.get_all_messages(), self.db.get_approved_dm_contacts()
-        ) else {
+        let Ok((Some(local_profile), contacts, messages, approved_contacts)) = self.db.run(|db| {
+            Ok((db.get_local_profile()?, db.get_contacts()?, db.get_all_messages()?, db.get_approved_dm_contacts()?))
+        }).await else {
+            eprintln!("Could not read the local profile and history for sync");
             return;
-        };
-        let local_profile = match self.db.get_local_profile() {
-            Ok(Some(p)) => p,
-            _ => {
-                eprintln!("Local profile not found on host");
-                return;
-            }
         };
 
         let avatar_bytes = if let Some(ref hash) = local_profile.avatar_hash {
             let p = crate::network::file_transfer::avatar_file_path(&self.app_data_dir, hash);
-            if p.exists() {
-                std::fs::read(p).ok()
-            } else {
-                None
-            }
+            tokio::fs::read(p).await.ok()
         } else {
             None
         };
@@ -426,12 +416,11 @@ impl DeviceSyncManager {
             tokio::fs::write(p, bytes).await.map_err(|e| e.to_string())?;
         }
 
-        let (contacts_imported, messages_imported) = self.db
-            .import_sync_data(Some(&bundle.profile), &bundle.contacts, &bundle.messages, &bundle.approved_contacts)
-            .map_err(|e| format!("Failed to import profile and history: {e}"))?;
-
         let new_node_id = bundle.profile.node_id.clone();
         let new_nickname = bundle.profile.nickname.clone();
+        let (contacts_imported, messages_imported) = self.db.run(move |db| {
+            db.import_sync_data(Some(&bundle.profile), &bundle.contacts, &bundle.messages, &bundle.approved_contacts)
+        }).await.map_err(|e| format!("Failed to import profile and history: {e}"))?;
 
         // 5. Reload NodeManager identity
         self.ft_manager.clear_transport(&new_node_id).await;

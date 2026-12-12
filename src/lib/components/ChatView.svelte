@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import type { Message, UserProfile, TransferProgressPayload, Contact, ContextMenuItem } from "../types";
@@ -15,6 +16,9 @@
     profile,
     contacts = [],
     messages,
+    historyHasMore,
+    historyLoading,
+    onLoadOlder,
     onSendMessage,
     onThemeApplied,
     onJoinRoom,
@@ -25,6 +29,9 @@
     profile: UserProfile | null;
     contacts?: Contact[];
     messages: Message[];
+    historyHasMore: boolean;
+    historyLoading: boolean;
+    onLoadOlder: () => Promise<void>;
     onSendMessage: (text: string) => Promise<void> | void;
     onThemeApplied: (theme: ThemeConfig) => void;
     onJoinRoom?: (roomIdOrTicket: string) => void;
@@ -119,16 +126,40 @@
     }
   });
 
-  $effect(() => {
-    // Scroll to bottom when new messages arrive
-    if (messages.length && messagesContainer) {
-      setTimeout(() => {
-        if (messagesContainer) {
-          messagesContainer.scrollTop = messagesContainer.scrollHeight;
-        }
-      }, 50);
+  let previousChat: string | undefined;
+  let previousTail: string | undefined;
+  $effect.pre(() => {
+    const feed = messagesContainer;
+    const chatId = activeChatId;
+    const tail = messages.at(-1)?.id;
+    if (!feed) return;
+    const followLatest = previousChat !== chatId || !previousTail
+      || feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48;
+    const changed = tail !== previousTail || chatId !== previousChat;
+    previousChat = chatId;
+    previousTail = tail;
+    if (changed && followLatest && !historyLoading) {
+      void tick().then(() => {
+        if (messagesContainer === feed && activeChatId === chatId) feed.scrollTop = feed.scrollHeight;
+      });
     }
   });
+
+  async function loadOlder() {
+    const feed = messagesContainer;
+    const chatId = activeChatId;
+    const previousHeight = feed?.scrollHeight ?? 0;
+    const previousTop = feed?.scrollTop ?? 0;
+    try {
+      await onLoadOlder();
+      await tick();
+      if (feed && messagesContainer === feed && activeChatId === chatId) {
+        feed.scrollTop = previousTop + feed.scrollHeight - previousHeight;
+      }
+    } catch (error) {
+      if (activeChatId === chatId) sendError = String(error);
+    }
+  }
 
   async function handleSend() {
     const text = messageInput.trim();
@@ -584,13 +615,18 @@
 
   <!-- Messages Scroll Area -->
   <div class="messages-feed" bind:this={messagesContainer}>
+    {#if historyHasMore}
+      <button type="button" class="load-older" disabled={historyLoading} onclick={loadOlder}>
+        {t("chat.loadOlder")}
+      </button>
+    {/if}
     {#if messages.length === 0}
       <div class="empty-chat">
         <span class="empty-icon">🗨️</span>
         <p>{t("chat.emptyChatDesc")}</p>
       </div>
     {:else}
-      {#each messages as msg}
+      {#each messages as msg (msg.id)}
         {@const detectedTheme = detectThemeInText(msg.content)}
         {@const callTicket = extractTicket(msg.content)}
         {@const senderContact = contacts.find((c) => c.node_id === msg.sender_id)}
@@ -998,6 +1034,16 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+  }
+
+  .load-older {
+    align-self: center;
+    background: transparent;
+    border: 1px solid currentColor;
+    border-radius: 6px;
+    color: inherit;
+    cursor: pointer;
+    padding: 0.4rem 0.75rem;
   }
 
   .empty-chat {

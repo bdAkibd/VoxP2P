@@ -320,9 +320,14 @@ impl AudioMixer {
         node_id: &str,
         initial_volume: f32,
     ) -> Result<Arc<PeerJitterBuffer>, String> {
-        let mut peers = self.peers.write().unwrap();
+        let peer = self.ensure_peer(node_id, initial_volume)?;
+        peer.set_volume(initial_volume);
+        Ok(peer)
+    }
+
+    pub(crate) fn ensure_peer(&self, node_id: &str, initial_volume: f32) -> Result<Arc<PeerJitterBuffer>, String> {
+        let mut peers = self.peers.write().map_err(|error| error.to_string())?;
         if let Some(peer) = peers.get(node_id) {
-            peer.set_volume(initial_volume);
             return Ok(peer.clone());
         }
         if peers.len() >= MAX_MIXER_PEERS {

@@ -506,16 +506,18 @@ impl AudioManager {
         }
     }
 
-    pub fn handle_incoming_audio_packet(&self, packet: &AudioPacket) -> Result<(), String> {
-        // If peer exists in contacts, preload custom volume if not yet configured
-        if self.mixer.get_peer_volume(&packet.sender_id).is_none() {
-            let initial_vol = match self.db.get_contact(&packet.sender_id) {
-                Ok(Some(contact)) => contact.custom_volume as f32,
-                _ => 1.0,
-            };
-            self.mixer.add_or_update_peer(&packet.sender_id, initial_vol)?;
+    pub(crate) async fn initial_peer_volume(&self, peer_id: &str) -> Option<f32> {
+        if self.mixer.get_peer_volume(peer_id).is_some() {
+            return None;
         }
+        let contact = self.db.background().get_contact(peer_id).await.ok().flatten();
+        Some(contact.map_or(1.0, |contact| contact.custom_volume as f32))
+    }
 
+    pub(crate) fn handle_incoming_audio_packet(&self, packet: &AudioPacket, initial_volume: Option<f32>) -> Result<(), String> {
+        if let Some(volume) = initial_volume {
+            self.mixer.ensure_peer(&packet.sender_id, volume)?;
+        }
         self.mixer.handle_audio_packet(packet)
     }
 }

@@ -1366,8 +1366,8 @@ impl RoomSession {
                     cb(&node_id);
                 }
                 if profile_changed {
-                    self.db
-                        .handle_profile_handshake(&node_id, &nickname, avatar_hash.as_deref())
+                    self.db.background()
+                        .handle_profile_handshake(&node_id, &nickname, avatar_hash.as_deref()).await
                         .map_err(|e| e.to_string())?;
                     if let Some(hash) = avatar_hash {
                         if let Some(cb) = self.avatar_cb.read().await.clone() {
@@ -1571,8 +1571,8 @@ impl RoomSession {
                     };
                     Self::emit_peers_updated(&self.peers_updated_cb, &st_clone);
                     let _ = self
-                        .db
-                        .handle_profile_handshake(&node_id, &nickname, avatar_hash.as_deref());
+                        .db.background()
+                        .handle_profile_handshake(&node_id, &nickname, avatar_hash.as_deref()).await;
                     if let Some(ref hash) = avatar_hash {
                         let cb_opt = self.avatar_cb.read().await.clone();
                         if let Some(cb) = cb_opt {
@@ -1610,8 +1610,8 @@ impl RoomSession {
                     delivered: 1,
                     is_edited: 0,
                 };
-                let inserted = self.db.insert_message_if_absent(&msg).map_err(|e| e.to_string())?;
-                if !inserted && self.db.get_message(&msg.id).map_err(|e| e.to_string())?
+                let inserted = self.db.background().insert_message_if_absent(&msg).await.map_err(|e| e.to_string())?;
+                if !inserted && self.db.background().get_message(&msg.id).await.map_err(|e| e.to_string())?
                     .is_some_and(|existing| existing.chat_id != self.room_id)
                 {
                     return Err("message ID already belongs to a different chat".to_string());
@@ -1624,25 +1624,33 @@ impl RoomSession {
             }
             RoomGossipMessage::MessageEdited { message_id, new_content } => {
                 validate_room_message(&new_content, None)?;
-                let target = self.db.get_message(&message_id).map_err(|e| e.to_string())?;
+                let target = self.db.background().get_message(&message_id).await.map_err(|e| e.to_string())?;
                 match target {
                     Some(existing) if existing.sender_id == from_id && existing.chat_id == self.room_id => {}
                     Some(_) => return Err("MessageEdited signer is not the message author".to_string()),
                     None => return Ok(()),
                 }
-                self.db.edit_message(&message_id, &new_content).map_err(|e| e.to_string())?;
+                if !self.db.background().edit_authored_message(&message_id, &self.room_id, &from_id, &new_content)
+                    .await.map_err(|e| e.to_string())?
+                {
+                    return Ok(());
+                }
                 if let Some(ref cb) = self.chat_edit_cb {
                     cb(&message_id, &new_content);
                 }
             }
             RoomGossipMessage::MessageDeleted { message_id } => {
-                let target = self.db.get_message(&message_id).map_err(|e| e.to_string())?;
+                let target = self.db.background().get_message(&message_id).await.map_err(|e| e.to_string())?;
                 match target {
                     Some(existing) if existing.sender_id == from_id && existing.chat_id == self.room_id => {}
                     Some(_) => return Err("MessageDeleted signer is not the message author".to_string()),
                     None => return Ok(()),
                 }
-                self.db.delete_message(&message_id).map_err(|e| e.to_string())?;
+                if !self.db.background().delete_authored_message(&message_id, &self.room_id, &from_id)
+                    .await.map_err(|e| e.to_string())?
+                {
+                    return Ok(());
+                }
                 if let Some(ref cb) = self.chat_delete_cb {
                     cb(&message_id);
                 }
@@ -1682,7 +1690,7 @@ impl RoomSession {
             is_edited: 0,
         };
 
-        self.db.insert_message(&msg).map_err(|e| e.to_string())?;
+        self.db.background().insert_message(&msg).await.map_err(|e| e.to_string())?;
 
         let gossip_msg = RoomGossipMessage::ChatMessage {
             message_id: id,
@@ -1694,7 +1702,7 @@ impl RoomSession {
         };
 
         self.broadcast_gossip(gossip_msg).await?;
-        self.db.mark_message_delivered(&msg.id).map_err(|e| e.to_string())?;
+        self.db.background().mark_message_delivered(&msg.id).await.map_err(|e| e.to_string())?;
 
         Ok(Message { delivered: 1, ..msg })
     }
@@ -2105,18 +2113,25 @@ impl RoomManager {
         self.recv_audio_packets.fetch_add(1, Ordering::Relaxed);
         self.log_audio_stats_if_needed().await;
 
-        let inner = self.inner.read().await;
-        let Some(room) = &inner.current_room else { return };
+        let (room, audio) = {
+            let inner = self.inner.read().await;
+            let Some(room) = &inner.current_room else { return };
+            (room.clone(), inner.audio_manager.clone())
+        };
 
         match room.handle_incoming_datagram(sender_id, raw_data).await {
             Ok(Some(packet)) => {
+                let Some(audio) = audio else { return };
+                let initial_volume = audio.initial_peer_volume(&packet.sender_id).await;
+                let inner = self.inner.read().await;
+                if !inner.current_room.as_ref().is_some_and(|active| Arc::ptr_eq(active, &room)) {
+                    return;
+                }
                 let state = room.state.read().await;
-                if let Some(am) = &inner.audio_manager {
-                    if state.get_peer(&packet.sender_id).is_some()
-                        && state.presence.get(&packet.sender_id).is_none_or(|presence| presence.joined_at == packet.session)
-                    {
-                        let _ = am.handle_incoming_audio_packet(&packet);
-                    }
+                if state.get_peer(&packet.sender_id).is_some()
+                    && state.presence.get(&packet.sender_id).is_none_or(|presence| presence.joined_at == packet.session)
+                {
+                    let _ = audio.handle_incoming_audio_packet(&packet, initial_volume);
                 }
             }
             Ok(None) => {}
@@ -2496,7 +2511,7 @@ impl RoomManager {
             });
 
             if !is_me_host {
-                let host_contact = self.db.get_contact(&effective_host_id).ok().flatten();
+                let host_contact = self.db.background().get_contact(&effective_host_id).await.ok().flatten();
                 let host_nickname = host_contact
                     .as_ref()
                     .map(|c| c.nickname.clone())

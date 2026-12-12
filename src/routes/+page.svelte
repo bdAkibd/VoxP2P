@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import type { UserProfile, Contact, RoomState, Message, DirectCallRingPayload, NodeNetworkStatus } from "$lib/types";
   import { initTheme, type ThemeConfig } from "$lib/theme";
   import { api } from "$lib/api";
@@ -19,6 +19,11 @@
   let unreadCounts = $state<Record<string, number>>({});
   let activeChatId = $state<string>("lobby");
   let messages = $state<Message[]>([]);
+  const historyPageSize = 50;
+  let historyCursor: Pick<Message, "id" | "timestamp"> | null = null;
+  let historyGeneration = 0;
+  let historyHasMore = $state(false);
+  let historyLoading = $state(false);
   let audioLevels = $state<Record<string, number>>({});
   let isMuted = $state<boolean>(false);
   let isDeafened = $state<boolean>(false);
@@ -183,7 +188,7 @@
       }).catch(console.error);
       loadContacts();
       if (activeChatId) {
-        api.getMessages(activeChatId, 50).then((res) => (messages = res)).catch(console.error);
+        void reloadHistory(activeChatId);
       }
     }).then((u) => (unlistenSyncImport = u));
 
@@ -248,18 +253,57 @@
   });
 
   $effect(() => {
-    // Whenever activeChatId changes, fetch latest messages and clear unread counter
-    if (activeChatId) {
-      if (unreadCounts[activeChatId]) {
+    const chatId = activeChatId;
+    if (!chatId) return;
+    untrack(() => {
+      if (unreadCounts[chatId]) {
         const next = { ...unreadCounts };
-        delete next[activeChatId];
+        delete next[chatId];
         unreadCounts = next;
       }
-      api.getMessages(activeChatId, 50).then((res) => {
-        messages = res;
-      }).catch(console.error);
-    }
+      void reloadHistory(chatId);
+    });
   });
+
+  function prependHistory(page: Message[]) {
+    const visible = page.slice(-historyPageSize);
+    historyHasMore = page.length > historyPageSize;
+    historyCursor = visible[0] ?? null;
+    const knownIds = new Set(messages.map((message) => message.id));
+    messages = [...visible.filter((message) => !knownIds.has(message.id)), ...messages];
+  }
+
+  async function reloadHistory(chatId: string) {
+    const generation = ++historyGeneration;
+    messages = [];
+    historyCursor = null;
+    historyHasMore = false;
+    historyLoading = false;
+    try {
+      const page = await api.getMessages(chatId, historyPageSize + 1);
+      if (generation === historyGeneration && chatId === activeChatId) {
+        prependHistory(page);
+      }
+    } catch (error) {
+      console.error("Failed to load chat history:", error);
+    }
+  }
+
+  async function loadOlderMessages() {
+    const cursor = historyCursor;
+    if (!historyHasMore || historyLoading || !cursor) return;
+    const chatId = activeChatId;
+    const generation = historyGeneration;
+    historyLoading = true;
+    try {
+      const page = await api.getMessages(chatId, historyPageSize + 1, cursor.timestamp, cursor.id);
+      if (generation === historyGeneration && chatId === activeChatId) {
+        prependHistory(page);
+      }
+    } finally {
+      if (generation === historyGeneration) historyLoading = false;
+    }
+  }
 
   async function loadContacts() {
     try {
@@ -528,6 +572,9 @@
         {profile}
         {contacts}
         {messages}
+        {historyHasMore}
+        {historyLoading}
+        onLoadOlder={loadOlderMessages}
         onSendMessage={handleSendMessage}
         onThemeApplied={handleThemeApplied}
         onJoinRoom={handleJoinRoom}
@@ -612,6 +659,9 @@
               {profile}
               {contacts}
               {messages}
+              {historyHasMore}
+              {historyLoading}
+              onLoadOlder={loadOlderMessages}
               onSendMessage={handleSendMessage}
               onThemeApplied={handleThemeApplied}
               onJoinRoom={(rid) => {
@@ -922,7 +972,7 @@
         }).catch(console.error);
         loadContacts();
         if (activeChatId) {
-          api.getMessages(activeChatId, 50).then((res) => (messages = res));
+          void reloadHistory(activeChatId);
         }
       }}
     />

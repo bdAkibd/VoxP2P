@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use crate::storage::models::{Contact, DmOperation, LocalProfile, Message};
 
@@ -13,6 +14,11 @@ pub(crate) enum IncomingOperation {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    async_access: Arc<tokio::sync::Semaphore>,
+}
+
+fn access_error(code: i32, message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(message.into()))
 }
 
 /// Applies the raw key with `PRAGMA key = "x'<hex>'"` and verifies it with a real read.
@@ -43,124 +49,54 @@ impl Database {
     }
 
     pub fn new_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.create_tables()?;
-        Ok(db)
+        Self::from_connection(Connection::open_in_memory()?)
     }
 
-    /// Opens (or creates) an SQLCipher-encrypted database file using a raw 256-bit key.
-    /// Fails if the key does not match the file, so a wrong key never yields a half-working app.
+    /// Opens an encrypted database and verifies WAL before making it available.
     pub fn open_encrypted<P: AsRef<Path>>(path: P, key: &[u8; 32]) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         apply_sqlcipher_key(&conn, key)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.create_tables()?;
-        Ok(db)
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(access_error(rusqlite::ffi::SQLITE_ERROR, format!("Expected WAL journal mode, got {mode}")));
+        }
+        Self::from_connection(conn)
     }
 
-    pub fn create_tables(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS local_profile (
-                node_id TEXT PRIMARY KEY,
-                secret_key_bytes BLOB NOT NULL,
-                nickname TEXT NOT NULL,
-                avatar_hash TEXT
-            )",
-            [],
-        )?;
+    fn from_connection(mut conn: Connection) -> Result<Self> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        super::migrations::migrate(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            async_access: Arc::new(tokio::sync::Semaphore::new(1)),
+        })
+    }
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS contacts (
-                node_id TEXT PRIMARY KEY,
-                nickname TEXT NOT NULL,
-                avatar_path TEXT,
-                custom_volume REAL DEFAULT 1.0,
-                last_seen INTEGER NOT NULL
-            )",
-            [],
-        )?;
+    fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| access_error(rusqlite::ffi::SQLITE_ABORT, "Database lock poisoned"))
+    }
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                chat_id TEXT NOT NULL,
-                sender_id TEXT NOT NULL,
-                content TEXT NOT NULL,
-                attachment_hash TEXT,
-                attachment_name TEXT,
-                timestamp INTEGER NOT NULL,
-                delivered INTEGER DEFAULT 0,
-                is_edited INTEGER DEFAULT 0
-            )",
-            [],
-        )?;
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN is_edited INTEGER DEFAULT 0", []);
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )",
-            [],
-        )?;
-
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, timestamp);
-             CREATE INDEX IF NOT EXISTS idx_messages_undelivered ON messages(delivered, chat_id);
-             CREATE TABLE IF NOT EXISTS dm_contact_state (
-                 node_id TEXT PRIMARY KEY,
-                 state INTEGER NOT NULL CHECK(state IN (-1, 0, 1))
-             );",
-        )?;
-
-        let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if current < 2 {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS pending_ops (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    peer_id TEXT NOT NULL,
-                    author_id TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    message_id TEXT,
-                    expires_at_ms INTEGER
-                );
-                CREATE INDEX IF NOT EXISTS idx_pending_ops_peer ON pending_ops(author_id, peer_id, seq);
-                CREATE TABLE IF NOT EXISTS dm_op_receipts (
-                    peer_id TEXT NOT NULL,
-                    op_id TEXT NOT NULL,
-                    expires_at_ms INTEGER,
-                    PRIMARY KEY(peer_id, op_id)
-                );
-                CREATE TABLE IF NOT EXISTS dm_delete_tombstones (
-                    peer_id TEXT NOT NULL,
-                    message_id TEXT NOT NULL,
-                    PRIMARY KEY(peer_id, message_id)
-                );
-                PRAGMA user_version = 2;",
-            )?;
-            tx.commit()?;
-        }
-
-        Ok(())
+    pub(crate) async fn run<T, F>(&self, query: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self) -> Result<T> + Send + 'static,
+    {
+        // Queue asynchronous callers before they occupy blocking-pool threads.
+        let permit = self.async_access.clone().acquire_owned().await
+            .map_err(|error| access_error(rusqlite::ffi::SQLITE_ABORT, error.to_string()))?;
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            query(&db)
+        }).await.map_err(|error| access_error(rusqlite::ffi::SQLITE_ABORT, error.to_string()))?
     }
 
     // --- Local Profile CRUD ---
 
     pub fn get_local_profile(&self) -> Result<Option<LocalProfile>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT node_id, secret_key_bytes, nickname, avatar_hash FROM local_profile ORDER BY rowid DESC LIMIT 1",
         )?;
@@ -178,7 +114,7 @@ impl Database {
     }
 
     pub fn save_local_profile(&self, profile: &LocalProfile) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "INSERT OR REPLACE INTO local_profile (node_id, secret_key_bytes, nickname, avatar_hash)
              VALUES (?1, ?2, ?3, ?4)",
@@ -206,7 +142,7 @@ impl Database {
         messages: &[Message],
         approved_contacts: &[String],
     ) -> Result<(usize, usize)> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.connection()?;
         let tx = conn.transaction()?;
         if let Some(profile) = profile {
             tx.execute("DELETE FROM local_profile", [])?;
@@ -247,7 +183,7 @@ impl Database {
     }
 
     pub fn update_profile(&self, nickname: &str, avatar_hash: Option<&str>) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "UPDATE local_profile SET nickname = ?1, avatar_hash = ?2",
             params![nickname, avatar_hash],
@@ -258,7 +194,7 @@ impl Database {
     // --- Contacts CRUD ---
 
     pub fn insert_or_update_contact(&self, contact: &Contact) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "INSERT OR REPLACE INTO contacts (node_id, nickname, avatar_path, custom_volume, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -325,7 +261,7 @@ impl Database {
     }
 
     pub fn get_contacts(&self) -> Result<Vec<Contact>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT node_id, nickname, avatar_path, custom_volume, last_seen
              FROM contacts
@@ -349,7 +285,7 @@ impl Database {
     }
 
     pub fn get_contact(&self, node_id: &str) -> Result<Option<Contact>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT node_id, nickname, avatar_path, custom_volume, last_seen
              FROM contacts
@@ -370,7 +306,7 @@ impl Database {
     }
 
     pub fn delete_contact(&self, node_id: &str) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.connection()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM contacts WHERE node_id = ?1", params![node_id])?;
         tx.execute("DELETE FROM dm_contact_state WHERE node_id = ?1 AND state = 1", params![node_id])?;
@@ -380,7 +316,7 @@ impl Database {
     }
 
     pub fn accept_dm_contact(&self, node_id: &str) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.connection()?;
         let tx = conn.transaction()?;
         let nickname = format!("Peer_{}", node_id.chars().take(4).collect::<String>());
         tx.execute(
@@ -398,7 +334,7 @@ impl Database {
     }
 
     pub fn dm_contact_accepted(&self, node_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM dm_contact_state WHERE node_id = ?1 AND state = 1)",
             params![node_id],
@@ -407,7 +343,7 @@ impl Database {
     }
 
     pub fn record_dm_contact_request(&self, node_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let inserted = conn.execute(
             "INSERT INTO dm_contact_state (node_id, state)
              SELECT ?1, 0 WHERE
@@ -428,19 +364,19 @@ impl Database {
     }
 
     fn get_dm_contact_ids_by_state(&self, state: i32) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut query = conn.prepare("SELECT node_id FROM dm_contact_state WHERE state = ?1 ORDER BY rowid")?;
         query.query_map([state], |row| row.get(0))?.collect()
     }
 
     pub fn dismiss_dm_contact_request(&self, node_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute("UPDATE dm_contact_state SET state = -1 WHERE node_id = ?1 AND state = 0", params![node_id])?;
         Ok(())
     }
 
     pub fn update_contact_volume(&self, node_id: &str, volume: f64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "UPDATE contacts SET custom_volume = ?1 WHERE node_id = ?2",
             params![volume, node_id],
@@ -449,7 +385,7 @@ impl Database {
     }
 
     pub fn update_contact_last_seen(&self, node_id: &str, timestamp: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "UPDATE contacts SET last_seen = ?1 WHERE node_id = ?2",
             params![timestamp, node_id],
@@ -460,7 +396,7 @@ impl Database {
     // --- Messages CRUD ---
 
     pub fn insert_message(&self, message: &Message) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "INSERT OR REPLACE INTO messages (id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -483,13 +419,13 @@ impl Database {
     /// preserving local state such as `is_edited` on duplicate deliveries.
     /// Returns `true` if a new row was inserted, `false` if it already existed.
     pub fn insert_message_if_absent(&self, message: &Message) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         Self::insert_missing_message(&conn, message)
     }
 
     /// Returns None for an ID already owned by a different chat/author.
     pub(crate) fn receive_dm_message(&self, message: &Message) -> Result<Option<bool>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let tx = conn.unchecked_transaction()?;
         let deleted: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM dm_delete_tombstones WHERE peer_id = ?1 AND message_id = ?2)",
@@ -514,7 +450,7 @@ impl Database {
     ) -> Result<bool> {
         let payload = serde_json::to_string(operation)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let tx = conn.unchecked_transaction()?;
         match operation {
             DmOperation::Edit { message_id, new_content } => {
@@ -553,7 +489,7 @@ impl Database {
     }
 
     pub(crate) fn receive_dm_operation(&self, peer: &str, id: &str, operation: &DmOperation) -> Result<IncomingOperation> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let tx = conn.unchecked_transaction()?;
         if tx.execute(
             "INSERT INTO dm_op_receipts(peer_id, op_id, expires_at_ms) VALUES (?1, ?2, ?3)
@@ -591,7 +527,7 @@ impl Database {
     }
 
     pub(crate) fn outbox_peers(&self, author: &str, now: i64) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute("DELETE FROM pending_ops WHERE expires_at_ms <= ?1", params![now])?;
         conn.execute("DELETE FROM dm_op_receipts WHERE expires_at_ms <= ?1", params![now])?;
         let mut stmt = conn.prepare(
@@ -602,7 +538,7 @@ impl Database {
     }
 
     pub(crate) fn next_dm_operation(&self, peer: &str, author: &str) -> Result<Option<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.query_row(
             "SELECT id, payload FROM pending_ops
              WHERE peer_id = ?1 AND author_id = ?2 AND (
@@ -616,7 +552,7 @@ impl Database {
     }
 
     pub(crate) fn finish_dm_operation(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -641,15 +577,27 @@ impl Database {
     }
 
     pub fn get_messages_for_chat(&self, chat_id: &str, limit: usize) -> Result<Vec<Message>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited
-             FROM messages
-             WHERE chat_id = ?1
-             ORDER BY timestamp DESC, rowid DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![chat_id, limit as i64], |row| {
+        self.get_messages_page(chat_id, limit, None, None)
+    }
+
+    pub fn get_messages_page(
+        &self, chat_id: &str, limit: usize, before_timestamp: Option<i64>, before_id: Option<&str>,
+    ) -> Result<Vec<Message>> {
+        let conn = self.connection()?;
+        let predicate = match (before_timestamp, before_id) {
+            (Some(_), Some(_)) => "AND (timestamp, id) < (?3, ?4)",
+            (Some(_), None) => "AND timestamp < ?3",
+            _ => "",
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name,
+                    timestamp, delivered, is_edited FROM messages
+             WHERE chat_id = ?1 {predicate}
+             ORDER BY timestamp DESC, id DESC LIMIT ?2"
+        ))?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let args = params![chat_id, limit, before_timestamp, before_id];
+        let rows = stmt.query_map(&args[..stmt.parameter_count()], |row| {
             Ok(Message {
                 id: row.get(0)?,
                 chat_id: row.get(1)?,
@@ -672,7 +620,7 @@ impl Database {
     }
 
     pub fn get_message(&self, message_id: &str) -> Result<Option<Message>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited
              FROM messages
@@ -697,7 +645,7 @@ impl Database {
     }
 
     pub fn edit_message(&self, message_id: &str, new_content: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "UPDATE messages SET content = ?1, is_edited = 1 WHERE id = ?2",
             params![new_content, message_id],
@@ -705,8 +653,22 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn edit_authored_message(&self, id: &str, chat: &str, author: &str, content: &str) -> Result<bool> {
+        Ok(self.connection()?.execute(
+            "UPDATE messages SET content = ?4, is_edited = 1 WHERE id = ?1 AND chat_id = ?2 AND sender_id = ?3",
+            params![id, chat, author, content],
+        )? != 0)
+    }
+
+    pub(crate) fn delete_authored_message(&self, id: &str, chat: &str, author: &str) -> Result<bool> {
+        Ok(self.connection()?.execute(
+            "DELETE FROM messages WHERE id = ?1 AND chat_id = ?2 AND sender_id = ?3",
+            params![id, chat, author],
+        )? != 0)
+    }
+
     pub fn mark_message_delivered(&self, message_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "UPDATE messages SET delivered = 1 WHERE id = ?1",
             params![message_id],
@@ -715,7 +677,7 @@ impl Database {
     }
 
     pub(crate) fn mark_outgoing_dm_delivered(&self, id: &str, peer: &str, author: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         Ok(conn.execute(
             "UPDATE messages SET delivered = 1 WHERE id = ?1 AND chat_id = ?2 AND sender_id = ?3 AND delivered = 0",
             params![id, peer, author],
@@ -723,7 +685,7 @@ impl Database {
     }
 
     pub(crate) fn next_undelivered_dm(&self, peer: &str, author: &str) -> Result<Option<Message>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.query_row(
             "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited
              FROM messages WHERE delivered = 0 AND chat_id = ?1 AND sender_id = ?2
@@ -745,7 +707,7 @@ impl Database {
 
     /// Fetches all messages across all chats/contacts (for device backup/sync).
     pub fn get_all_messages(&self) -> Result<Vec<Message>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited
              FROM messages
@@ -774,7 +736,7 @@ impl Database {
 
     /// Fetches all undelivered messages across all chats/contacts.
     pub fn get_all_undelivered_messages(&self) -> Result<Vec<Message>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited
              FROM messages
@@ -804,7 +766,7 @@ impl Database {
 
     /// Fetches all undelivered messages queued for a given contact / node_id.
     pub fn get_undelivered_messages(&self, node_id: &str) -> Result<Vec<Message>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited
              FROM messages
@@ -833,7 +795,7 @@ impl Database {
     }
 
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
         Ok(())
     }
@@ -841,7 +803,7 @@ impl Database {
     // --- App Settings CRUD ---
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = ?1")?;
         let mut rows = stmt.query([key])?;
         if let Some(row) = rows.next()? {
@@ -852,7 +814,7 @@ impl Database {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         conn.execute(
             "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -862,7 +824,7 @@ impl Database {
     }
 
     pub fn get_all_settings(&self) -> Result<HashMap<String, String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.connection()?;
         let mut stmt = conn.prepare("SELECT key, value FROM app_settings")?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut map = HashMap::new();
@@ -1151,6 +1113,91 @@ mod tests {
         assert_eq!(all.get("bypass_vpn"), Some(&"false".to_string()));
         assert_eq!(all.get("rnnoise_enabled"), Some(&"true".to_string()));
         assert_eq!(all.get("vad_threshold"), Some(&"0.45".to_string()));
+    }
+
+    #[test]
+    fn test_numbered_migrations_upgrade_a_legacy_database_and_enable_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let key = [29; 32];
+        {
+            let conn = Connection::open(&path).unwrap();
+            apply_sqlcipher_key(&conn, &key).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, sender_id TEXT NOT NULL,
+                     content TEXT NOT NULL, attachment_hash TEXT, attachment_name TEXT,
+                     timestamp INTEGER NOT NULL, delivered INTEGER DEFAULT 0
+                 );
+                 INSERT INTO messages (id, chat_id, sender_id, content, timestamp)
+                 VALUES ('legacy', 'chat', 'local', 'keep this', 1);",
+            ).unwrap();
+        }
+        let db = Database::open_encrypted(&path, &key).unwrap();
+        let message = db.get_message("legacy").unwrap().unwrap();
+        assert_eq!(message.content, "keep this");
+        assert_eq!(message.is_edited, 0);
+        {
+            let conn = db.connection().unwrap();
+            assert_eq!(conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)).unwrap(), "wal");
+            assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 3);
+            for (query, expected_index) in [
+                ("SELECT * FROM messages WHERE chat_id = 'chat' AND (timestamp, id) < (42, 'x')
+                  ORDER BY timestamp DESC, id DESC LIMIT 50", "idx_messages_chat_ts_id"),
+                ("SELECT * FROM messages WHERE delivered = 0 AND chat_id = 'chat'", "idx_messages_undelivered"),
+                ("SELECT * FROM messages WHERE delivered = 0 AND sender_id = 'local' AND chat_id = 'chat'
+                  ORDER BY timestamp, rowid LIMIT 1", "idx_messages_outbox"),
+            ] {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap();
+                let plan: Vec<String> = stmt.query_map([], |row| row.get(3)).unwrap()
+                    .collect::<Result<_>>().unwrap();
+                assert!(plan.iter().any(|entry| entry.contains(expected_index)), "{query}: {plan:?}");
+            }
+        }
+        drop(db);
+        let reopened = Database::open_encrypted(&path, &key).unwrap();
+        assert_eq!(reopened.get_messages_for_chat("chat", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_message_pages_use_timestamp_and_id_without_skips_or_overlap() {
+        let db = Database::new_in_memory().unwrap();
+        let mut msg = Message {
+            id: String::new(), chat_id: "chat".to_string(), sender_id: "local".to_string(),
+            content: String::new(), attachment_hash: None, attachment_name: None,
+            timestamp: 0, delivered: 1, is_edited: 0,
+        };
+        for (id, timestamp) in [("d", 3), ("a", 1), ("e", 4), ("c", 3), ("b", 3)] {
+            msg.id = id.to_string();
+            msg.timestamp = timestamp;
+            db.insert_message(&msg).unwrap();
+        }
+        let ids = |page: Vec<Message>| page.into_iter().map(|message| message.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.get_messages_page("chat", 2, None, None).unwrap()), ["d", "e"]);
+        assert_eq!(ids(db.get_messages_page("chat", 2, Some(3), Some("d")).unwrap()), ["b", "c"]);
+        assert_eq!(ids(db.get_messages_page("chat", 2, Some(3), Some("b")).unwrap()), ["a"]);
+        assert_eq!(ids(db.get_messages_page("chat", 2, Some(3), None).unwrap()), ["a"]);
+        assert!(db.get_messages_page("other", 2, Some(3), Some("d")).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_blocking_queries_leave_the_async_executor_responsive() {
+        let db = Database::new_in_memory().unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, locked) = std::sync::mpsc::channel();
+        let worker_db = db.clone();
+        let running = tokio::spawn(async move {
+            worker_db.run(move |db| {
+                entered.send(()).unwrap();
+                locked.recv_timeout(Duration::from_secs(2)).unwrap();
+                db.get_all_settings()
+            }).await
+        });
+        waiting.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), db.background().get_contacts()).await.is_err());
+        release.send(()).unwrap();
+        assert!(running.await.unwrap().is_ok());
+        assert!(db.background().get_contacts().await.is_ok());
     }
 
     #[test]

@@ -78,6 +78,7 @@ export interface TranslationSchema {
     removeContactRemoving: string;
   };
   chat: {
+    loadOlder: string;
     dropFilesTitle: string;
     dropFilesDesc: string;
     roomPrefix: string;

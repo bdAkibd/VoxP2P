@@ -62,6 +62,7 @@ export const en: TranslationSchema = {
     removeContactRemoving: "Removing...",
   },
   chat: {
+    loadOlder: "Load older messages",
     dropFilesTitle: "Drop files to send via P2P",
     dropFilesDesc: "Instant zero-server transfer via iroh-blobs",
     roomPrefix: "Room: {name}",

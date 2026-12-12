@@ -100,17 +100,17 @@ pub async fn add_contact(
 }
 
 #[tauri::command]
-pub fn get_dm_contact_requests(db: State<'_, Database>) -> Result<Vec<String>, String> {
-    db.get_dm_contact_requests().map_err(|error| error.to_string())
+pub async fn get_dm_contact_requests(db: State<'_, Database>) -> Result<Vec<String>, String> {
+    db.background().get_dm_contact_requests().await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn dismiss_dm_contact_request(
+pub async fn dismiss_dm_contact_request(
     node_id: String,
     db: State<'_, Database>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    db.dismiss_dm_contact_request(&node_id).map_err(|error| error.to_string())?;
+    db.background().dismiss_dm_contact_request(&node_id).await.map_err(|error| error.to_string())?;
     use tauri::Emitter;
     let _ = app.emit("dm-contact-requests://updated", ());
     Ok(())
@@ -129,16 +129,16 @@ pub async fn get_network_status(
 }
 
 #[tauri::command]
-pub fn get_contacts(db: State<'_, Database>) -> Result<Vec<Contact>, String> {
-    db.get_contacts().map_err(|e| e.to_string())
+pub async fn get_contacts(db: State<'_, Database>) -> Result<Vec<Contact>, String> {
+    db.background().get_contacts().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn get_undelivered_messages(
+pub async fn get_undelivered_messages(
     node_id: String,
     db: State<'_, Database>,
 ) -> Result<Vec<Message>, String> {
-    db.get_undelivered_messages(&node_id).map_err(|e| e.to_string())
+    db.background().get_undelivered_messages(&node_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -254,7 +254,7 @@ pub fn set_deafen(
 }
 
 #[tauri::command]
-pub fn set_peer_volume(
+pub async fn set_peer_volume(
     node_id: String,
     volume: f32,
     audio_manager: State<'_, Arc<AudioManager>>,
@@ -262,7 +262,9 @@ pub fn set_peer_volume(
     if !(0.0..=2.0).contains(&volume) {
         return Err("Volume out of range [0.0, 2.0]".to_string());
     }
-    audio_manager.set_peer_volume(&node_id, volume)
+    let audio = audio_manager.inner().clone();
+    tokio::task::spawn_blocking(move || audio.set_peer_volume(&node_id, volume))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -588,13 +590,19 @@ pub async fn send_message(
 }
 
 #[tauri::command]
-pub fn get_messages(
+pub async fn get_messages(
     chat_id: String,
     limit: Option<usize>,
+    before_timestamp: Option<i64>,
+    before_id: Option<String>,
     db: State<'_, Database>,
 ) -> Result<Vec<Message>, String> {
-    db.get_messages_for_chat(&chat_id, limit.unwrap_or(50))
-        .map_err(|e| e.to_string())
+    if before_id.is_some() && before_timestamp.is_none() {
+        return Err("A message ID cursor requires before_timestamp".to_string());
+    }
+    let limit = limit.unwrap_or(50).min(200);
+    db.run(move |db| db.get_messages_page(&chat_id, limit, before_timestamp, before_id.as_deref()))
+        .await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -606,8 +614,8 @@ pub async fn edit_message(
     ft_manager: State<'_, Arc<FileTransferManager>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    let msg = db
-        .get_message(&message_id)
+    let msg = db.background()
+        .get_message(&message_id).await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Message not found".to_string())?;
     if msg.sender_id != room_manager.get_local_node_id().await {
@@ -623,7 +631,7 @@ pub async fn edit_message(
             message_id: message_id.clone(), new_content: new_content.clone(),
         }).await?;
     } else {
-        db.edit_message(&message_id, &new_content).map_err(|e| e.to_string())?;
+        db.background().edit_message(&message_id, &new_content).await.map_err(|e| e.to_string())?;
     }
 
     use tauri::Emitter;
@@ -653,7 +661,7 @@ pub async fn delete_message(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     let for_everyone = for_everyone.unwrap_or(false);
-    let msg_opt = db.get_message(&message_id).map_err(|e| e.to_string())?;
+    let msg_opt = db.background().get_message(&message_id).await.map_err(|e| e.to_string())?;
     let remote_message = msg_opt.as_ref().filter(|_| for_everyone);
     if let Some(msg) = remote_message {
         if msg.sender_id != room_manager.get_local_node_id().await {
@@ -668,7 +676,7 @@ pub async fn delete_message(
     if let Some(msg) = remote_message.filter(|msg| active_room.is_none() && iroh::PublicKey::from_str(&msg.chat_id).is_ok()) {
         ft_manager.queue_message_operation(&msg.chat_id, DmOperation::Delete { message_id: message_id.clone() }).await?;
     } else {
-        db.delete_message(&message_id).map_err(|e| e.to_string())?;
+        db.background().delete_message(&message_id).await.map_err(|e| e.to_string())?;
     }
 
     use tauri::Emitter;
@@ -692,7 +700,7 @@ pub async fn delete_contact(
     db: State<'_, Database>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    db.delete_contact(&node_id).map_err(|e| e.to_string())?;
+    db.background().delete_contact(&node_id).await.map_err(|e| e.to_string())?;
     use tauri::Emitter;
     let _ = app_handle.emit("contacts://updated", ());
     Ok(())
@@ -717,8 +725,8 @@ pub async fn set_bypass_vpn(
 }
 
 #[tauri::command]
-pub fn get_app_settings(db: State<'_, Database>) -> Result<HashMap<String, String>, String> {
-    db.get_all_settings().map_err(|e| e.to_string())
+pub async fn get_app_settings(db: State<'_, Database>) -> Result<HashMap<String, String>, String> {
+    db.background().get_all_settings().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -732,7 +740,7 @@ pub async fn set_app_setting(
     if key == "dm_contacts_only" && !matches!(value.as_str(), "true" | "false") {
         return Err("Invalid contacts-only setting".to_string());
     }
-    db.set_setting(&key, &value).map_err(|e| e.to_string())?;
+    db.background().set_setting(&key, &value).await.map_err(|e| e.to_string())?;
 
     match key.as_str() {
         "bypass_vpn" => {

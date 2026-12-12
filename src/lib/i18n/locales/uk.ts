@@ -62,6 +62,7 @@ export const uk: TranslationSchema = {
     removeContactRemoving: "Видалення...",
   },
   chat: {
+    loadOlder: "Завантажити попередні повідомлення",
     dropFilesTitle: "Перетягніть файли для відправки через P2P",
     dropFilesDesc: "Миттєва передача без серверів через iroh-blobs",
     roomPrefix: "Кімната: {name}",

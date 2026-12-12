@@ -62,6 +62,7 @@ export const ja: TranslationSchema = {
     removeContactRemoving: "削除中...",
   },
   chat: {
+    loadOlder: "以前のメッセージを読み込む",
     dropFilesTitle: "P2P で送信するファイルをドロップ",
     dropFilesDesc: "iroh-blobs による完全サーバーレスの即時転送",
     roomPrefix: "ルーム: {name}",

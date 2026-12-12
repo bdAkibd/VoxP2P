@@ -276,7 +276,7 @@ impl NodeManager {
 
     fn load_or_create_identity(
         db: &Database,
-    ) -> Result<(SecretKey, LocalProfile), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> rusqlite::Result<(SecretKey, LocalProfile)> {
         if let Some(profile) = db.get_local_profile()? {
             if profile.secret_key_bytes.len() == 32 {
                 let mut key_bytes = [0u8; 32];
@@ -333,7 +333,7 @@ impl NodeManager {
     }
 
     pub async fn reload_identity(&self) -> Result<UserProfile, String> {
-        let (new_secret_key, new_profile) = Self::load_or_create_identity(&self.db)
+        let (new_secret_key, new_profile) = self.db.run(Self::load_or_create_identity).await
             .map_err(|e| format!("Failed to load synced identity from DB: {e}"))?;
 
         let mut state = self.state.write().await;
@@ -586,8 +586,8 @@ impl NodeManager {
             state.profile.avatar_hash.clone()
         };
 
-        self.db
-            .update_profile(&nickname, avatar_hash.as_deref())
+        self.db.background()
+            .update_profile(&nickname, avatar_hash.as_deref()).await
             .map_err(|e| e.to_string())?;
 
         state.profile.nickname = nickname;
@@ -601,8 +601,8 @@ impl NodeManager {
         avatar_hash: Option<String>,
     ) -> Result<UserProfile, String> {
         let mut state = self.state.write().await;
-        self.db
-            .update_profile(&state.profile.nickname, avatar_hash.as_deref())
+        self.db.background()
+            .update_profile(&state.profile.nickname, avatar_hash.as_deref()).await
             .map_err(|e| e.to_string())?;
 
         state.profile.avatar_hash = avatar_hash;
@@ -617,9 +617,10 @@ impl NodeManager {
             return Err("Cannot add your own node as a contact".to_string());
         }
         let node_id = peer_pk.to_string();
-        self.db.accept_dm_contact(&node_id).map_err(|e| e.to_string())?;
-        let contact = self.db.get_contact(&node_id).map_err(|e| e.to_string())?
-            .ok_or("Contact was removed")?;
+        let contact = self.db.run(move |db| {
+            db.accept_dm_contact(&node_id)?;
+            db.get_contact(&node_id)
+        }).await.map_err(|e| e.to_string())?.ok_or("Contact was removed")?;
 
         self.record_peer_connection(peer_pk).await;
 
