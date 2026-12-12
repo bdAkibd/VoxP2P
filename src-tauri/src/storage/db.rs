@@ -2,7 +2,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use rusqlite::{params, Connection, OptionalExtension, Result};
-use crate::storage::models::{Contact, LocalProfile, Message};
+use crate::storage::models::{Contact, DmOperation, LocalProfile, Message};
+
+pub(crate) enum IncomingOperation {
+    Applied,
+    AlreadyHandled,
+    Unauthorized,
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -118,11 +124,34 @@ impl Database {
              );",
         )?;
 
-        // Schema version 1 = the tables above plus the indexes. Future changes add numbered steps here.
-        const SCHEMA_VERSION: i64 = 1;
         let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if current < SCHEMA_VERSION {
-            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        if current < 2 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS pending_ops (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    peer_id TEXT NOT NULL,
+                    author_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    message_id TEXT,
+                    expires_at_ms INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_pending_ops_peer ON pending_ops(author_id, peer_id, seq);
+                CREATE TABLE IF NOT EXISTS dm_op_receipts (
+                    peer_id TEXT NOT NULL,
+                    op_id TEXT NOT NULL,
+                    expires_at_ms INTEGER,
+                    PRIMARY KEY(peer_id, op_id)
+                );
+                CREATE TABLE IF NOT EXISTS dm_delete_tombstones (
+                    peer_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    PRIMARY KEY(peer_id, message_id)
+                );
+                PRAGMA user_version = 2;",
+            )?;
+            tx.commit()?;
         }
 
         Ok(())
@@ -345,6 +374,8 @@ impl Database {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM contacts WHERE node_id = ?1", params![node_id])?;
         tx.execute("DELETE FROM dm_contact_state WHERE node_id = ?1 AND state = 1", params![node_id])?;
+        tx.execute("DELETE FROM pending_ops WHERE peer_id = ?1", params![node_id])?;
+        tx.execute("DELETE FROM messages WHERE chat_id = ?1 AND delivered = 0", params![node_id])?;
         tx.commit()
     }
 
@@ -456,6 +487,140 @@ impl Database {
         Self::insert_missing_message(&conn, message)
     }
 
+    /// Returns None for an ID already owned by a different chat/author.
+    pub(crate) fn receive_dm_message(&self, message: &Message) -> Result<Option<bool>> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let deleted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dm_delete_tombstones WHERE peer_id = ?1 AND message_id = ?2)",
+            params![message.sender_id, message.id], |row| row.get(0),
+        )?;
+        let result = if deleted {
+            Some(false)
+        } else if Self::insert_missing_message(&tx, message)? {
+            Some(true)
+        } else {
+            tx.query_row(
+                "SELECT 0 FROM messages WHERE id = ?1 AND sender_id = ?2 AND chat_id = ?3",
+                params![message.id, message.sender_id, message.chat_id], |row| row.get(0),
+            ).optional()?
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn queue_dm_operation(
+        &self, id: &str, peer: &str, author: &str, operation: &DmOperation,
+    ) -> Result<bool> {
+        let payload = serde_json::to_string(operation)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        match operation {
+            DmOperation::Edit { message_id, new_content } => {
+                if tx.execute(
+                    "UPDATE messages SET content = ?1, is_edited = 1
+                     WHERE id = ?2 AND chat_id = ?3 AND sender_id = ?4",
+                    params![new_content, message_id, peer, author],
+                )? == 0 {
+                    return Ok(false);
+                }
+            }
+            DmOperation::Delete { message_id } => {
+                if tx.execute("DELETE FROM messages WHERE id = ?1 AND chat_id = ?2 AND sender_id = ?3",
+                    params![message_id, peer, author],
+                )? == 0 {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "DELETE FROM pending_ops WHERE author_id = ?1 AND peer_id = ?2 AND message_id = ?3",
+                    params![author, peer, message_id],
+                )?;
+            }
+            DmOperation::Ring { .. } => {
+                tx.execute("DELETE FROM pending_ops WHERE author_id = ?1 AND peer_id = ?2 AND expires_at_ms IS NOT NULL",
+                    params![author, peer],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO pending_ops(id, peer_id, author_id, payload, message_id, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, peer, author, payload, operation.message_id(), operation.expires_at_ms()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn receive_dm_operation(&self, peer: &str, id: &str, operation: &DmOperation) -> Result<IncomingOperation> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        if tx.execute(
+            "INSERT INTO dm_op_receipts(peer_id, op_id, expires_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(peer_id, op_id) DO NOTHING",
+            params![peer, id, operation.expires_at_ms()],
+        )? == 0 {
+            return Ok(IncomingOperation::AlreadyHandled);
+        }
+        if let Some(message_id) = operation.message_id() {
+            let owner = tx.query_row("SELECT sender_id, chat_id FROM messages WHERE id = ?1",
+                params![message_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional()?;
+            if owner.as_ref().is_some_and(|(author, chat)| author != peer || chat != peer) {
+                return Ok(IncomingOperation::Unauthorized);
+            }
+            match operation {
+                DmOperation::Edit { new_content, .. } => {
+                    tx.execute("UPDATE messages SET content = ?1, is_edited = 1 WHERE id = ?2",
+                        params![new_content, message_id])?;
+                }
+                DmOperation::Delete { .. } => {
+                    tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+                    tx.execute("INSERT OR IGNORE INTO dm_delete_tombstones (peer_id, message_id) VALUES (?1, ?2)",
+                        params![peer, message_id])?;
+                }
+                DmOperation::Ring { .. } => {}
+            }
+            if owner.is_none() {
+                tx.commit()?;
+                return Ok(IncomingOperation::AlreadyHandled);
+            }
+        }
+        tx.commit()?;
+        Ok(IncomingOperation::Applied)
+    }
+
+    pub(crate) fn outbox_peers(&self, author: &str, now: i64) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pending_ops WHERE expires_at_ms <= ?1", params![now])?;
+        conn.execute("DELETE FROM dm_op_receipts WHERE expires_at_ms <= ?1", params![now])?;
+        let mut stmt = conn.prepare(
+            "SELECT peer_id FROM pending_ops WHERE author_id = ?1
+             UNION SELECT chat_id FROM messages WHERE sender_id = ?1 AND delivered = 0",
+        )?;
+        stmt.query_map(params![author], |row| row.get(0))?.collect()
+    }
+
+    pub(crate) fn next_dm_operation(&self, peer: &str, author: &str) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, payload FROM pending_ops
+             WHERE peer_id = ?1 AND author_id = ?2 AND (
+                 message_id IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM messages WHERE id = pending_ops.message_id AND delivered = 0
+                 )
+             )
+             ORDER BY expires_at_ms IS NULL, seq LIMIT 1",
+            params![peer, author], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()
+    }
+
+    pub(crate) fn finish_dm_operation(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     fn insert_missing_message(conn: &Connection, message: &Message) -> Result<bool> {
         let rows = conn.execute(
             "INSERT INTO messages (id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited)
@@ -547,6 +712,35 @@ impl Database {
             params![message_id],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn mark_outgoing_dm_delivered(&self, id: &str, peer: &str, author: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE messages SET delivered = 1 WHERE id = ?1 AND chat_id = ?2 AND sender_id = ?3 AND delivered = 0",
+            params![id, peer, author],
+        )? != 0)
+    }
+
+    pub(crate) fn next_undelivered_dm(&self, peer: &str, author: &str) -> Result<Option<Message>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, chat_id, sender_id, content, attachment_hash, attachment_name, timestamp, delivered, is_edited
+             FROM messages WHERE delivered = 0 AND chat_id = ?1 AND sender_id = ?2
+             ORDER BY timestamp, rowid LIMIT 1",
+            params![peer, author],
+            |row| Ok(Message {
+                id: row.get(0)?,
+                chat_id: row.get(1)?,
+                sender_id: row.get(2)?,
+                content: row.get(3)?,
+                attachment_hash: row.get(4)?,
+                attachment_name: row.get(5)?,
+                timestamp: row.get(6)?,
+                delivered: row.get(7)?,
+                is_edited: row.get::<_, Option<i32>>(8)?.unwrap_or(0),
+            }),
+        ).optional()
     }
 
     /// Fetches all messages across all chats/contacts (for device backup/sync).
@@ -808,6 +1002,58 @@ mod tests {
 
         db.delete_contact("peer_node_abc").unwrap();
         assert!(db.get_contact("peer_node_abc").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_outbox_persists_operations_deduplicates_retries_and_clears_deleted_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.db");
+        let key = [29; 32];
+        let mut message = Message {
+            id: "message".to_string(), chat_id: "bob".to_string(), sender_id: "alice".to_string(),
+            content: "original".to_string(), attachment_hash: None, attachment_name: None,
+            timestamp: 1, delivered: 0, is_edited: 0,
+        };
+        let edit = DmOperation::Edit { message_id: message.id.clone(), new_content: "edited".to_string() };
+        {
+            let db = Database::open_encrypted(&path, &key).unwrap();
+            db.insert_message(&message).unwrap();
+            assert!(db.queue_dm_operation("edit1", "bob", "alice", &edit).unwrap());
+            assert!(db.next_dm_operation("bob", "alice").unwrap().is_none());
+            assert_eq!(db.next_undelivered_dm("bob", "alice").unwrap().unwrap().content, "edited");
+            assert!(db.mark_outgoing_dm_delivered("message", "bob", "alice").unwrap());
+        }
+        let db = Database::open_encrypted(&path, &key).unwrap();
+        assert_eq!(db.outbox_peers("alice", 0).unwrap(), vec!["bob"]);
+        assert_eq!(db.next_dm_operation("bob", "alice").unwrap().unwrap().0, "edit1");
+
+        let receiver = Database::new_in_memory().unwrap();
+        message.chat_id = "alice".to_string();
+        message.delivered = 1;
+        assert_eq!(receiver.receive_dm_message(&message).unwrap(), Some(true));
+        assert!(matches!(receiver.receive_dm_operation("alice", "edit1", &edit).unwrap(), IncomingOperation::Applied));
+        let newer = DmOperation::Edit { message_id: message.id.clone(), new_content: "newer".to_string() };
+        receiver.receive_dm_operation("alice", "edit2", &newer).unwrap();
+        assert!(matches!(receiver.receive_dm_operation("alice", "edit1", &edit).unwrap(), IncomingOperation::AlreadyHandled));
+        assert_eq!(receiver.get_message(&message.id).unwrap().unwrap().content, "newer");
+
+        let deletion = DmOperation::Delete { message_id: message.id.clone() };
+        assert!(matches!(receiver.receive_dm_operation("mallory", "delete1", &deletion).unwrap(),
+            IncomingOperation::Unauthorized));
+        assert!(db.queue_dm_operation("delete1", "bob", "alice", &deletion).unwrap());
+        assert_eq!(db.next_dm_operation("bob", "alice").unwrap().unwrap().0, "delete1");
+        assert!(matches!(receiver.receive_dm_operation("alice", "delete1", &deletion).unwrap(), IncomingOperation::Applied));
+        assert!(matches!(receiver.receive_dm_operation("alice", "delete1", &deletion).unwrap(), IncomingOperation::AlreadyHandled));
+        assert_eq!(receiver.receive_dm_message(&message).unwrap(), Some(false));
+        assert!(receiver.get_message(&message.id).unwrap().is_none());
+
+        message.id = "unsent".to_string();
+        message.chat_id = "bob".to_string();
+        message.delivered = 0;
+        db.insert_message(&message).unwrap();
+        db.delete_contact("bob").unwrap();
+        assert!(db.outbox_peers("alice", 0).unwrap().is_empty());
+        assert!(db.get_message("unsent").unwrap().is_none());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::network::file_transfer::{
 use crate::network::node::{NodeManager, NodeStatus, UserProfile};
 use crate::network::room::{RoomGossipMessage, RoomManager, RoomState};
 use crate::storage::db::Database;
-use crate::storage::models::{Contact, Message};
+use crate::storage::models::{Contact, DmOperation, Message};
 
 #[tauri::command]
 pub async fn get_my_profile(node_manager: State<'_, NodeManager>) -> Result<UserProfile, String> {
@@ -357,7 +357,6 @@ pub async fn start_direct_call(
     recipient_node_id: String,
     room_manager: State<'_, RoomManager>,
     ft_manager: State<'_, Arc<FileTransferManager>>,
-    db: State<'_, Database>,
 ) -> Result<RoomState, String> {
     let recipient = iroh::PublicKey::from_str(&recipient_node_id)
         .map_err(|_| "Invalid recipient node ID".to_string())?;
@@ -365,25 +364,10 @@ pub async fn start_direct_call(
     let session = room_manager.create_direct_call(recipient).await?;
     let state = session.state.read().await.clone();
     let ticket = state.ticket.clone().ok_or_else(|| "Call invitation is unavailable".to_string())?;
-    let ring = crate::network::file_transfer::DmPayload::DirectCallRing {
-        caller_id: session.local_node_id.clone(),
-        room_ticket: ticket.clone(),
-    };
-    let ft_manager = ft_manager.inner().clone();
-    let manager = room_manager.inner().clone();
-    let approved = db.dm_contact_accepted(&recipient_node_id).unwrap_or(false);
-    tokio::spawn(async move {
-        if !manager.get_current_room().await.is_some_and(|room| Arc::ptr_eq(&room, &session)) {
-            return;
-        }
-        if let Err(err) = ft_manager.send_direct_call_ring(&recipient_node_id, ring).await {
-            eprintln!("[Call] Could not ring {recipient_node_id}: {err}");
-            if approved && manager.get_current_room().await.is_some_and(|room| Arc::ptr_eq(&room, &session)) {
-                let invite = format!("📞 Incoming 1-on-1 Call: {ticket}");
-                let _ = ft_manager.send_direct_message(&recipient_node_id, &invite, None, None).await;
-            }
-        }
-    });
+    if let Err(error) = ft_manager.queue_call_ring(&recipient_node_id, ticket, &session).await {
+        room_manager.leave_room_if_current(&session).await;
+        return Err(error);
+    }
 
     crate::network::mobile_service::set_foreground_call_service(
         true,
@@ -634,8 +618,13 @@ pub async fn edit_message(
         crate::network::room::validate_room_message(&new_content, None)?;
     }
 
-    db.edit_message(&message_id, &new_content)
-        .map_err(|e| e.to_string())?;
+    if active_room.is_none() && iroh::PublicKey::from_str(&msg.chat_id).is_ok() {
+        ft_manager.queue_message_operation(&msg.chat_id, DmOperation::Edit {
+            message_id: message_id.clone(), new_content: new_content.clone(),
+        }).await?;
+    } else {
+        db.edit_message(&message_id, &new_content).map_err(|e| e.to_string())?;
+    }
 
     use tauri::Emitter;
     let _ = app_handle.emit(
@@ -651,18 +640,6 @@ pub async fn edit_message(
         return room.broadcast_gossip(RoomGossipMessage::MessageEdited { message_id, new_content }).await;
     }
 
-    // Otherwise send DmPayload::MessageEdited over DM_ALPN
-    let recipient_id = if msg.sender_id == msg.chat_id {
-        msg.sender_id
-    } else {
-        msg.chat_id
-    };
-    let payload = crate::network::file_transfer::DmPayload::MessageEdited {
-        message_id,
-        new_content,
-    };
-    let _ = ft_manager.send_dm_payload(&recipient_id, payload).await;
-
     Ok(())
 }
 
@@ -677,15 +654,22 @@ pub async fn delete_message(
 ) -> Result<(), String> {
     let for_everyone = for_everyone.unwrap_or(false);
     let msg_opt = db.get_message(&message_id).map_err(|e| e.to_string())?;
-    if for_everyone {
-        if let Some(msg) = &msg_opt {
-            if msg.sender_id != room_manager.get_local_node_id().await {
-                return Err("Only the author can delete this message for everyone".to_string());
-            }
+    let remote_message = msg_opt.as_ref().filter(|_| for_everyone);
+    if let Some(msg) = remote_message {
+        if msg.sender_id != room_manager.get_local_node_id().await {
+            return Err("Only the author can delete this message for everyone".to_string());
         }
     }
-
-    db.delete_message(&message_id).map_err(|e| e.to_string())?;
+    let active_room = if let Some(msg) = remote_message {
+        room_manager.get_current_room().await.filter(|room| room.room_id == msg.chat_id)
+    } else {
+        None
+    };
+    if let Some(msg) = remote_message.filter(|msg| active_room.is_none() && iroh::PublicKey::from_str(&msg.chat_id).is_ok()) {
+        ft_manager.queue_message_operation(&msg.chat_id, DmOperation::Delete { message_id: message_id.clone() }).await?;
+    } else {
+        db.delete_message(&message_id).map_err(|e| e.to_string())?;
+    }
 
     use tauri::Emitter;
     let _ = app_handle.emit(
@@ -695,25 +679,8 @@ pub async fn delete_message(
         },
     );
 
-    if for_everyone {
-        if let Some(msg) = msg_opt {
-            let current_room_opt = room_manager.get_current_room().await;
-            if let Some(room) = current_room_opt {
-                if room.room_id == msg.chat_id {
-                    return room.broadcast_gossip(RoomGossipMessage::MessageDeleted { message_id }).await;
-                }
-            }
-
-            let recipient_id = if msg.sender_id == msg.chat_id {
-                msg.sender_id
-            } else {
-                msg.chat_id
-            };
-            let payload = crate::network::file_transfer::DmPayload::MessageDeleted {
-                message_id,
-            };
-            let _ = ft_manager.send_dm_payload(&recipient_id, payload).await;
-        }
+    if let Some(room) = active_room {
+        return room.broadcast_gossip(RoomGossipMessage::MessageDeleted { message_id }).await;
     }
 
     Ok(())

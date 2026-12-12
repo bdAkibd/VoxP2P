@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -21,8 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ipc::events::TransferProgressPayload;
 pub use crate::network::room::ChatMessageCallback;
-use crate::storage::db::Database;
-use crate::storage::models::Message;
+use crate::network::room::RoomSession;
+use crate::storage::db::{Database, IncomingOperation};
+use crate::storage::models::{DmOperation, Message};
 
 pub const DM_ALPN: &[u8] = b"/p2pchat/dm/1";
 pub const DIRECT_MESSAGE_ALPN: &[u8] = DM_ALPN;
@@ -116,6 +117,10 @@ pub struct ImportSyncResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DmPayload {
+    OutboxOperation {
+        operation_id: String,
+        operation: DmOperation,
+    },
     #[serde(alias = "Message")]
     DirectMessage {
         #[serde(flatten)]
@@ -354,6 +359,12 @@ pub async fn download_avatar_blob(
 
 const DM_CONNECT_TIMEOUT: Duration = Duration::from_millis(12_000);
 const DM_ACK_TIMEOUT: Duration = Duration::from_millis(4_000);
+const RING_LIFETIME_MS: i64 = 45_000;
+const MAX_OUTBOX_WORKERS: usize = 32;
+
+fn outbox_now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
 
 /// Per-peer exponential backoff state with a monotonic epoch counter.
 /// The epoch prevents an in-flight failed connection attempt from overwriting
@@ -454,7 +465,8 @@ impl DirectMessageHandler {
         if !matches!(&payload, DmPayload::DeliveryAck { .. })
             && !self.db.dm_contact_accepted(peer_id).unwrap_or(false)
         {
-            if matches!(&payload, DmPayload::DirectMessage { .. } | DmPayload::DirectCallRing { .. })
+            if matches!(&payload, DmPayload::DirectMessage { .. } | DmPayload::DirectCallRing { .. }
+                | DmPayload::OutboxOperation { operation: DmOperation::Ring { .. }, .. })
                 && self.db.record_dm_contact_request(peer_id).unwrap_or(false)
                 && let Some(app) = &*self.app_handle.read().await
             {
@@ -470,13 +482,7 @@ impl DirectMessageHandler {
                 message.chat_id = peer_id.to_string();
                 message.delivered = 1;
 
-                let inserted = self.db.insert_message_if_absent(&message).ok()?;
-                if !inserted && !matches!(
-                    self.db.get_message(&message.id),
-                    Ok(Some(stored)) if stored.chat_id == peer_id && stored.sender_id == peer_id
-                ) {
-                    return None;
-                }
+                let inserted = self.db.receive_dm_message(&message).ok()??;
 
                 // Peer is confirmed online: reset backoff and wake outbox flush immediately
                 reset_peer_backoff(&self.peer_backoff, peer_id).await;
@@ -617,6 +623,45 @@ impl DirectMessageHandler {
                 Some(DmPayload::DeliveryAck {
                     message_id: "ring".to_string(),
                 })
+            }
+            DmPayload::OutboxOperation { operation_id, operation } => {
+                if PublicKey::from_str(&operation_id).is_err() {
+                    return None;
+                }
+                if let DmOperation::Ring { room_ticket, expires_at_ms } = &operation {
+                    let now = outbox_now_ms();
+                    if *expires_at_ms <= now || *expires_at_ms > now + RING_LIFETIME_MS * 2 {
+                        return None;
+                    }
+                    let invitation = crate::network::room::RoomTicket::from_ticket_string(room_ticket).ok()?;
+                    if !invitation.matches_direct_call(peer_id, &self.local_node_id.read().await) {
+                        return None;
+                    }
+                }
+                match self.db.receive_dm_operation(peer_id, &operation_id, &operation).ok()? {
+                    IncomingOperation::Unauthorized => return None,
+                    IncomingOperation::AlreadyHandled => {}
+                    IncomingOperation::Applied => {
+                        if let Some(app) = &*self.app_handle.read().await {
+                            use crate::ipc::events::*;
+                            use tauri::Emitter;
+                            match operation {
+                                DmOperation::Edit { message_id, new_content } => {
+                                    let _ = app.emit(EVENT_CHAT_MESSAGE_EDITED, MessageEditedPayload { message_id, new_content });
+                                }
+                                DmOperation::Delete { message_id } => {
+                                    let _ = app.emit(EVENT_CHAT_MESSAGE_DELETED, MessageDeletedPayload { message_id });
+                                }
+                                DmOperation::Ring { room_ticket, .. } => {
+                                    let _ = app.emit(EVENT_CALL_INCOMING_RING, DirectCallRingPayload {
+                                        caller_id: peer_id.to_string(), room_ticket,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(DmPayload::DeliveryAck { message_id: operation_id })
             }
             DmPayload::MessageEdited {
                 message_id,
@@ -771,6 +816,8 @@ pub struct FileTransferManager {
     chat_cb: Option<ChatMessageCallback>,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
     offline_watcher_cancel: Arc<AtomicBool>,
+    offline_watcher_started: AtomicBool,
+    live_rings: RwLock<HashMap<String, (Weak<RoomSession>, i64)>>,
     outbox_notify: Arc<tokio::sync::Notify>,
     peer_backoff: Arc<RwLock<HashMap<String, PeerBackoffState>>>,
     peer_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -804,6 +851,8 @@ impl FileTransferManager {
             chat_cb,
             app_handle: Arc::new(RwLock::new(app_handle)),
             offline_watcher_cancel: Arc::new(AtomicBool::new(false)),
+            offline_watcher_started: AtomicBool::new(false),
+            live_rings: RwLock::new(HashMap::new()),
             outbox_notify: Arc::new(tokio::sync::Notify::new()),
             peer_backoff: Arc::new(RwLock::new(HashMap::new())),
             peer_locks: Arc::new(RwLock::new(HashMap::new())),
@@ -854,6 +903,7 @@ impl FileTransferManager {
         *self.endpoint.write().await = Some(endpoint);
         *self.blobs_store.write().await = Some(blobs_store);
         *self.local_node_id.write().await = local_node_id;
+        self.outbox_notify.notify_one();
     }
 
     pub fn create_dm_handler(&self) -> DirectMessageHandler {
@@ -993,7 +1043,6 @@ impl FileTransferManager {
 
         // Trigger immediate outbox sync if direct recipient
         if PublicKey::from_str(&target_chat).is_ok() {
-            reset_peer_backoff(&self.peer_backoff, &target_chat).await;
             self.outbox_notify.notify_one();
         }
 
@@ -1057,9 +1106,6 @@ impl FileTransferManager {
             cb(&msg);
         }
 
-        // Reset backoff for this contact since user actively sent a new message
-        reset_peer_backoff(&self.peer_backoff, recipient_node_id).await;
-
         // Trigger the outbox sync worker immediately
         self.outbox_notify.notify_one();
 
@@ -1084,7 +1130,8 @@ impl FileTransferManager {
     /// Returns a pooled `DM_ALPN` connection for `recipient_node_id` or establishes a new one.
     /// The boolean in the returned tuple is `true` if a new connection was created.
     async fn get_or_connect_dm(&self, recipient_node_id: &str) -> Result<(Connection, bool), String> {
-        if let Some(conn) = self.dm_connections.read().await.get(recipient_node_id).cloned() {
+        let cached = self.dm_connections.read().await.get(recipient_node_id).cloned();
+        if let Some(conn) = cached {
             if conn.close_reason().is_none() {
                 return Ok((conn, false));
             }
@@ -1113,7 +1160,6 @@ impl FileTransferManager {
             .write()
             .await
             .insert(recipient_node_id.to_string(), conn.clone());
-        reset_peer_backoff(&self.peer_backoff, recipient_node_id).await;
         self.record_peer_addr(&endpoint, target_pk).await;
 
         Ok((conn, true))
@@ -1197,18 +1243,15 @@ impl FileTransferManager {
             DmPayload::DirectMessage { message } => message.id.as_str(),
             DmPayload::MessageEdited { message_id, .. } | DmPayload::MessageDeleted { message_id } => message_id,
             DmPayload::DirectCallRing { .. } => "ring",
+            DmPayload::OutboxOperation { operation_id, .. } => operation_id,
             _ => return Err("This DM payload does not expect a delivery acknowledgement".to_string()),
         };
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| format!("open_bi failed for {recipient_node_id}: {e}"))?;
-
-        write_framed_payload(&mut send, payload)
-            .await
-            .map_err(|e| format!("write_framed_payload failed for {recipient_node_id}: {e}"))?;
-
-        match tokio::time::timeout(DM_ACK_TIMEOUT, read_framed_payload(&mut recv)).await {
+        let exchange = async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|error| error.to_string())?;
+            write_framed_payload(&mut send, payload).await.map_err(|error| error.to_string())?;
+            read_framed_payload(&mut recv).await.map_err(|error| error.to_string())
+        };
+        match tokio::time::timeout(DM_ACK_TIMEOUT, exchange).await {
             Ok(Ok(reply)) if matches_delivery_ack(&reply, expected_id) => Ok(()),
             Ok(Ok(_)) => Err(format!("Unexpected acknowledgement from {recipient_node_id}")),
             Ok(Err(e)) => Err(format!("Ack read failed for {recipient_node_id}: {e}")),
@@ -1227,6 +1270,9 @@ impl FileTransferManager {
             eprintln!("[DM] send_dm_payload connect error: {e}");
             e
         })?;
+        if is_new {
+            let _ = tokio::time::timeout(DM_ACK_TIMEOUT, self.send_profile_handshake_on_conn(&conn)).await;
+        }
 
         match self
             .send_payload_on_conn(&conn, recipient_node_id, &payload)
@@ -1241,6 +1287,7 @@ impl FileTransferManager {
                             eprintln!("[DM] send_dm_payload reconnect error: {e}");
                             e
                         })?;
+                    let _ = tokio::time::timeout(DM_ACK_TIMEOUT, self.send_profile_handshake_on_conn(&fresh_conn)).await;
                     if let Err(retry_err) = self
                         .send_payload_on_conn(&fresh_conn, recipient_node_id, &payload)
                         .await
@@ -1257,260 +1304,184 @@ impl FileTransferManager {
         }
     }
 
-    /// Sends a direct call ring request over `DM_ALPN` to initiate a private 1-on-1 call.
-    pub async fn send_direct_call_ring(
-        &self,
-        recipient_node_id: &str,
-        ring: DmPayload,
+    pub(crate) async fn queue_message_operation(
+        &self, peer: &str, operation: DmOperation,
     ) -> Result<(), String> {
-        self.send_dm_payload(recipient_node_id, ring).await
+        let id = iroh::SecretKey::generate().public().to_string();
+        let author = self.local_node_id.read().await;
+        let payload = DmPayload::OutboxOperation { operation_id: id.clone(), operation: operation.clone() };
+        if serde_json::to_vec(&payload).map_err(|error| error.to_string())?.len() > MAX_DM_FRAME_BYTES {
+            return Err("DM operation exceeds the 256 KiB frame limit".to_string());
+        }
+        if !self.db.queue_dm_operation(&id, peer, &author, &operation).map_err(|error| error.to_string())? {
+            return Err("Message is no longer available to change".to_string());
+        }
+        self.outbox_notify.notify_one();
+        Ok(())
     }
 
-    /// Flushes any pending offline messages queued for `recipient_node_id`.
-    pub async fn flush_undelivered_messages(&self, recipient_node_id: &str) -> Result<usize, String> {
-        let pending = self
-            .db
-            .get_undelivered_messages(recipient_node_id)
-            .map_err(|e| e.to_string())?;
-
-        if pending.is_empty() {
-            return Ok(0);
+    pub(crate) async fn queue_call_ring(
+        &self, peer: &str, ticket: String, room: &Arc<RoomSession>,
+    ) -> Result<(), String> {
+        let id = iroh::SecretKey::generate().public().to_string();
+        let expires_at_ms = outbox_now_ms() + RING_LIFETIME_MS;
+        let operation = DmOperation::Ring { room_ticket: ticket, expires_at_ms };
+        let mut rings = self.live_rings.write().await;
+        if room.is_closing() {
+            return Err("The call has already ended".to_string());
         }
-
-        self.flush_contact_outbox(recipient_node_id, pending).await
+        self.db.queue_dm_operation(&id, peer, &room.local_node_id, &operation)
+            .map_err(|error| error.to_string())?;
+        rings.insert(id, (Arc::downgrade(room), expires_at_ms));
+        drop(rings);
+        self.outbox_notify.notify_one();
+        Ok(())
     }
 
-    /// Attempts to deliver a list of queued messages for a specific contact over QUIC `DM_ALPN`.
-    pub async fn flush_contact_outbox(
-        &self,
-        recipient_node_id: &str,
-        messages: Vec<Message>,
-    ) -> Result<usize, String> {
-        let peer_mutex = self.get_peer_lock(recipient_node_id).await;
-        let _peer_guard = peer_mutex.lock().await;
-
-        let attempt_epoch = get_peer_backoff_epoch(&self.peer_backoff, recipient_node_id).await;
-
-        let (mut conn, mut is_new_conn) = match self.get_or_connect_dm(recipient_node_id).await {
-            Ok(res) => res,
-            Err(err_msg) => {
-                if PublicKey::from_str(recipient_node_id).is_ok() && err_msg != "Endpoint not ready" {
-                    if let Some((failures, delay_secs)) = record_peer_backoff_failure(
-                        &self.peer_backoff,
-                        recipient_node_id,
-                        attempt_epoch,
-                    )
-                    .await
-                    {
-                        eprintln!(
-                            "[DM] Outbox connect failed for {recipient_node_id} (attempt={failures}, backoff={delay_secs}s): {err_msg}"
-                        );
-                    }
-                }
-                return Err(err_msg);
+    /// Sends the next queued operations for one peer. A single worker owns its ordering.
+    pub async fn flush_undelivered_messages(&self, peer: &str) -> Result<usize, String> {
+        let peer_mutex = self.get_peer_lock(peer).await;
+        let _guard = peer_mutex.lock().await;
+        let author = self.local_node_id.read().await.clone();
+        let mut delivered = 0;
+        for _ in 0..16 {
+            if *self.local_node_id.read().await != author {
+                break;
             }
-        };
-
-        if is_new_conn {
-            self.send_profile_handshake_on_conn(&conn).await;
-        }
-
-        let mut delivered_count = 0;
-        let mut retried_stale_conn = false;
-
-        for mut msg in messages {
-            // Skip if another flush already marked this message delivered before we acquired peer_lock
-            if let Ok(Some(current)) = self.db.get_message(&msg.id) {
-                if current.delivered == 1 {
-                    continue;
-                }
+            if self.peer_backoff.read().await.get(peer).and_then(|state| state.next_try)
+                .is_some_and(|next| Instant::now() < next)
+            {
+                break;
             }
-
-            loop {
-                let (mut send, mut recv) = match conn.open_bi().await {
-                    Ok(bi) => bi,
-                    Err(e) => {
-                        eprintln!("[DM] open_bi failed for {recipient_node_id} (msg_id={}): {e}", msg.id);
-                        self.invalidate_dm_connection(recipient_node_id).await;
-                        if !is_new_conn && !retried_stale_conn {
-                            retried_stale_conn = true;
-                            if let Ok((fresh_conn, fresh_is_new)) = self.get_or_connect_dm(recipient_node_id).await {
-                                conn = fresh_conn;
-                                is_new_conn = fresh_is_new;
-                                if is_new_conn {
-                                    self.send_profile_handshake_on_conn(&conn).await;
-                                }
-                                continue;
-                            }
-                        }
-                        return Ok(delivered_count);
-                    }
-                };
-
-                let payload = DmPayload::DirectMessage {
-                    message: msg.clone(),
-                };
-
-                if let Err(e) = write_framed_payload(&mut send, &payload).await {
-                    eprintln!("[DM] write_framed_payload failed for {recipient_node_id} (msg_id={}): {e}", msg.id);
-                    self.invalidate_dm_connection(recipient_node_id).await;
-                    if !is_new_conn && !retried_stale_conn {
-                        retried_stale_conn = true;
-                        if let Ok((fresh_conn, fresh_is_new)) = self.get_or_connect_dm(recipient_node_id).await {
-                            conn = fresh_conn;
-                            is_new_conn = fresh_is_new;
-                            if is_new_conn {
-                                self.send_profile_handshake_on_conn(&conn).await;
-                            }
-                            continue;
-                        }
-                    }
-                    return Ok(delivered_count);
+            let epoch = get_peer_backoff_epoch(&self.peer_backoff, peer).await;
+            match self.flush_peer_item(peer, &author).await {
+                Ok(None) => break,
+                Ok(Some(is_message)) => {
+                    delivered += usize::from(is_message);
+                    reset_peer_backoff(&self.peer_backoff, peer).await;
                 }
-
-                let ack_res = tokio::time::timeout(
-                    DM_ACK_TIMEOUT,
-                    read_framed_payload(&mut recv),
-                )
-                .await;
-
-                match ack_res {
-                    Ok(Ok(reply)) if matches_delivery_ack(&reply, &msg.id) => {
-                        if let Err(e) = self.db.mark_message_delivered(&msg.id) {
-                            eprintln!("[DM] Failed to mark message {} delivered in DB: {e}", msg.id);
-                        }
-                        msg.delivered = 1;
-                        delivered_count += 1;
-
-                        if let Some(ref app) = *self.app_handle.read().await {
-                            use tauri::Emitter;
-                            let _ = app.emit(
-                                crate::ipc::events::EVENT_CHAT_MESSAGE_DELIVERED,
-                                crate::ipc::events::MessageDeliveredPayload {
-                                    message_id: msg.id.clone(),
-                                },
-                            );
-                        }
-
-                        if let Some(ref cb) = self.chat_cb {
-                            cb(&msg);
-                        }
-                        break;
+                Err(error) => {
+                    if let Some((failures, delay)) = record_peer_backoff_failure(&self.peer_backoff, peer, epoch).await {
+                        eprintln!("[DM] Outbox failure for {peer} (attempt={failures}, retry in {delay}s): {error}");
                     }
-                    Ok(Ok(other)) => {
-                        eprintln!(
-                            "[DM] Unexpected ack payload from {recipient_node_id} for msg_id={}: {other:?}",
-                            msg.id
-                        );
-                        self.invalidate_dm_connection(recipient_node_id).await;
-                        return Ok(delivered_count);
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!("[DM] Ack read error from {recipient_node_id} (msg_id={}): {e}", msg.id);
-                        self.invalidate_dm_connection(recipient_node_id).await;
-                        if !is_new_conn && !retried_stale_conn {
-                            retried_stale_conn = true;
-                            if let Ok((fresh_conn, fresh_is_new)) = self.get_or_connect_dm(recipient_node_id).await {
-                                conn = fresh_conn;
-                                is_new_conn = fresh_is_new;
-                                if is_new_conn {
-                                    self.send_profile_handshake_on_conn(&conn).await;
-                                }
-                                continue;
-                            }
-                        }
-                        return Ok(delivered_count);
-                    }
-                    Err(_) => {
-                        eprintln!("[DM] Ack timed out for {recipient_node_id} (msg_id={})", msg.id);
-                        self.invalidate_dm_connection(recipient_node_id).await;
-                        return Ok(delivered_count);
-                    }
+                    return Err(error);
                 }
             }
         }
-
-        Ok(delivered_count)
+        Ok(delivered)
     }
 
-    /// Queries SQLite for contacts with `delivered = 0` messages and synchronizes them concurrently.
-    pub async fn sync_outbox(&self) {
-        let undelivered = match self.db.get_all_undelivered_messages() {
-            Ok(msgs) => msgs,
-            Err(e) => {
-                eprintln!("[DM] Failed to query undelivered messages: {e}");
-                return;
+    async fn flush_peer_item(&self, peer: &str, author: &str) -> Result<Option<bool>, String> {
+        if let Some((id, json)) = self.db.next_dm_operation(peer, author).map_err(|error| error.to_string())? {
+            let operation: DmOperation = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+            if let DmOperation::Ring { expires_at_ms, .. } = &operation {
+                let active = self.live_rings.read().await.get(&id)
+                    .and_then(|(room, _)| room.upgrade()).is_some_and(|room| !room.is_closing());
+                if *expires_at_ms <= outbox_now_ms() || !active {
+                    self.db.finish_dm_operation(&id).map_err(|error| error.to_string())?;
+                    self.live_rings.write().await.remove(&id);
+                    return Ok(Some(false));
+                }
             }
-        };
-        if undelivered.is_empty() {
-            return;
-        }
-
-        let mut recipient_map: HashMap<String, Vec<Message>> = HashMap::new();
-        for msg in undelivered {
-            if PublicKey::from_str(&msg.chat_id).is_ok() {
-                recipient_map.entry(msg.chat_id.clone()).or_default().push(msg);
+            let payload = DmPayload::OutboxOperation { operation_id: id.clone(), operation };
+            self.send_dm_payload(peer, payload).await?;
+            self.db.finish_dm_operation(&id).map_err(|error| error.to_string())?;
+            self.live_rings.write().await.remove(&id);
+            Ok(Some(false))
+        } else {
+            let Some(message) = self.db.next_undelivered_dm(peer, author).map_err(|error| error.to_string())? else { return Ok(None) };
+            let payload = DmPayload::DirectMessage { message: message.clone() };
+            self.send_dm_payload(peer, payload).await?;
+            if !self.db.mark_outgoing_dm_delivered(&message.id, peer, author).map_err(|error| error.to_string())? {
+                return Ok(Some(false));
             }
+            if let Some(app) = &*self.app_handle.read().await {
+                use tauri::Emitter;
+                let _ = app.emit(
+                    crate::ipc::events::EVENT_CHAT_MESSAGE_DELIVERED,
+                    crate::ipc::events::MessageDeliveredPayload { message_id: message.id.clone() },
+                );
+            }
+            if let Some(ref cb) = self.chat_cb {
+                // An edit may have been committed while the original message was in flight.
+                if let Ok(Some(current)) = self.db.get_message(&message.id) {
+                    cb(&current);
+                }
+            }
+            Ok(Some(true))
         }
-
-        if recipient_map.is_empty() {
-            return;
-        }
-
-        let now = Instant::now();
-        let ready_recipients: Vec<(String, Vec<Message>)> = {
-            let guard = self.peer_backoff.read().await;
-            recipient_map
-                .into_iter()
-                .filter(|(recipient, _)| {
-                    if let Some(state) = guard.get(recipient) {
-                        if let Some(next_try) = state.next_try {
-                            return now >= next_try;
-                        }
-                    }
-                    true
-                })
-                .collect()
-        };
-
-        if ready_recipients.is_empty() {
-            return;
-        }
-
-        use futures::stream::{self, StreamExt};
-        stream::iter(ready_recipients)
-            .for_each_concurrent(Some(8), |(recipient, messages)| async move {
-                let _ = self.flush_contact_outbox(&recipient, messages).await;
-            })
-            .await;
     }
 
-    /// Spawns the Briar-style outbox sync worker that runs every 5 seconds (and is triggered immediately on `send_dm`).
+    /// Dispatches due peers independently. A completed worker frees its own slot immediately.
     pub fn start_offline_queue_watcher(self: &Arc<Self>) {
-        let cancel = self.offline_watcher_cancel.clone();
-        let notify = self.outbox_notify.clone();
+        if self.offline_watcher_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.offline_watcher_cancel.store(false, Ordering::Release);
         let this = self.clone();
-
-        let task_fn = async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            while !cancel.load(Ordering::Acquire) {
+        let task = async move {
+            let mut workers = tokio::task::JoinSet::new();
+            let mut active = HashMap::new();
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while !this.offline_watcher_cancel.load(Ordering::Acquire) {
                 tokio::select! {
-                    _ = interval.tick() => {},
-                    _ = notify.notified() => {},
+                    _ = interval.tick() => {}
+                    _ = this.outbox_notify.notified() => {}
+                    result = workers.join_next_with_id(), if !active.is_empty() => {
+                        if let Some(result) = result {
+                            let id = match result {
+                                Ok((id, ())) => id,
+                                Err(error) => error.id(),
+                            };
+                            active.remove(&id);
+                        }
+                    }
                 }
-
-                if cancel.load(Ordering::Acquire) {
+                if this.offline_watcher_cancel.load(Ordering::Acquire) {
                     break;
                 }
 
-                this.sync_outbox().await;
-            }
-        };
+                let now = outbox_now_ms();
+                this.live_rings.write().await.retain(|_, (room, expiry)| {
+                    *expiry > now && room.upgrade().is_some_and(|room| !room.is_closing())
+                });
+                let author = this.local_node_id.read().await.clone();
+                let peers = match this.db.outbox_peers(&author, now) {
+                    Ok(peers) => peers,
+                    Err(error) => {
+                        eprintln!("[DM] Could not query outbox: {error}");
+                        continue;
+                    }
+                };
+                if this.endpoint.read().await.is_none() {
+                    continue;
+                }
 
+                let backoff = this.peer_backoff.read().await;
+                let busy: HashSet<_> = active.values().collect();
+                let now = Instant::now();
+                let due: Vec<_> = peers.into_iter().filter(|peer| {
+                    !busy.contains(peer) && PublicKey::from_str(peer).is_ok()
+                        && backoff.get(peer).and_then(|state| state.next_try).is_none_or(|next| now >= next)
+                }).take(MAX_OUTBOX_WORKERS.saturating_sub(active.len())).collect();
+                drop(backoff);
+                for peer in due {
+                    let worker = this.clone();
+                    let recipient = peer.clone();
+                    let handle = workers.spawn(async move {
+                        let _ = worker.flush_undelivered_messages(&recipient).await;
+                    });
+                    active.insert(handle.id(), peer);
+                }
+            }
+            workers.shutdown().await;
+            this.offline_watcher_started.store(false, Ordering::Release);
+        };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(task_fn);
+            handle.spawn(task);
         } else {
-            tauri::async_runtime::spawn(task_fn);
+            tauri::async_runtime::spawn(task);
         }
     }
 
@@ -2029,6 +2000,7 @@ impl FileTransferManager {
 
     pub fn stop(&self) {
         self.offline_watcher_cancel.store(true, Ordering::Release);
+        self.outbox_notify.notify_one();
     }
 }
 
@@ -2427,7 +2399,7 @@ mod tests {
         let ft_b = FileTransferManager::new(db_b.clone(), temp_b.clone());
 
         let ep_a = Endpoint::builder(presets::Minimal)
-            .secret_key(sk_a)
+            .secret_key(sk_a.clone())
             .address_lookup(lookup_a.clone())
             .bind()
             .await
@@ -2469,7 +2441,7 @@ mod tests {
         lookup_a.add_endpoint_info(ep_b.addr());
         lookup_b.add_endpoint_info(ep_a.addr());
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while db_b.get_dm_contact_requests().unwrap().is_empty() {
             assert!(tokio::time::Instant::now() < deadline, "Expected a DM contact request");
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2479,7 +2451,7 @@ mod tests {
         db_b.accept_dm_contact(&id_a).unwrap();
 
         // Wait for A's outbox watcher to automatically deliver the offline message once backoff expires
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         loop {
             let a_msg = db_a.get_message(&offline_msg.id).unwrap().unwrap();
             let b_msgs = db_b.get_messages_for_chat(&id_a, 50).unwrap();
@@ -2529,35 +2501,96 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // 4. Reliable delivery of MessageEdited and MessageDeleted via send_dm_payload
-        ft_a.send_dm_payload(
-            &id_b,
-            DmPayload::MessageEdited {
+        #[derive(Debug)]
+        struct DelayedWrongAck(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+        impl ProtocolHandler for DelayedWrongAck {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                let (mut send, mut recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
+                read_framed_payload(&mut recv).await.map_err(AcceptError::from_boxed)?;
+                self.0.notify_one();
+                self.1.notified().await;
+                write_framed_payload(&mut send, &DmPayload::DeliveryAck { message_id: "wrong".to_string() })
+                    .await.map_err(AcceptError::from_boxed)?;
+                let _ = send.stopped().await;
+                Ok(())
+            }
+        }
+
+        let stalled = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let stalled_id = stalled.id().to_string();
+        lookup_a.add_endpoint_info(stalled.addr());
+        let stalled_started = Arc::new(tokio::sync::Notify::new());
+        let release_stalled = Arc::new(tokio::sync::Notify::new());
+        let stalled_router = Router::builder(stalled).accept(DM_ALPN,
+            DelayedWrongAck(stalled_started.clone(), release_stalled.clone()),
+        ).spawn();
+        let stalled_msg = ft_a.send_direct_message(&stalled_id, "Stalled", None, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stalled_started.notified()).await.unwrap();
+
+        // A newly queued edit to B is delivered while the other peer still withholds its ACK.
+        ft_a.queue_message_operation(&id_b,
+            DmOperation::Edit {
                 message_id: msg_ab.id.clone(),
                 new_content: "Online A to B (edited)".to_string(),
             },
         )
         .await
         .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while db_b.get_message(&msg_ab.id).unwrap().unwrap().is_edited != 1 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("B should receive the edit while the other peer is stalled");
+        release_stalled.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while ft_a.peer_backoff.read().await.get(&stalled_id).and_then(|state| state.next_try).is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("Wrong ACK must put this peer into backoff");
+        assert_eq!(db_a.get_message(&stalled_msg.id).unwrap().unwrap().delivered, 0);
 
         let edited_on_b = db_b.get_message(&msg_ab.id).unwrap().unwrap();
         assert_eq!(edited_on_b.content, "Online A to B (edited)");
         assert_eq!(edited_on_b.is_edited, 1);
 
-        ft_a.send_dm_payload(
+        ft_a.queue_message_operation(
             &id_b,
-            DmPayload::MessageDeleted {
+            DmOperation::Delete {
                 message_id: msg_ab.id.clone(),
             },
         )
         .await
         .unwrap();
 
-        assert!(db_b.get_message(&msg_ab.id).unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db_b.get_message(&msg_ab.id).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+
+        let room = RoomSession::new("call_test".to_string(), id_a.clone(), sk_a,
+            id_a.clone(), db_a.clone(), None, None);
+        let invitation_json = serde_json::json!({
+            "topic": {"Private": {"secret": vec![3; 32]}},
+            "name": "Direct call",
+            "direct_call": {"caller": ep_a.id(), "recipient": ep_b.id()},
+            "bootstrap_nodes": [ep_a.addr()],
+        });
+        let ticket = crate::network::room::RoomTicket::from_ticket_string(&invitation_json.to_string())
+            .unwrap().to_ticket_string().unwrap();
+        ft_a.queue_call_ring(&id_b, ticket, &room).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db_a.next_dm_operation(&id_b, &id_a).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("Valid ring must be acknowledged");
+        room.close().await;
 
         // Cleanup
-        ft_a.offline_watcher_cancel.store(true, Ordering::Release);
-        ft_b.offline_watcher_cancel.store(true, Ordering::Release);
+        ft_a.stop();
+        ft_b.stop();
+        stalled_router.shutdown().await.unwrap();
         let _ = router_a.shutdown().await;
         let _ = router_b.shutdown().await;
         tokio::fs::remove_dir_all(&temp_a).await.ok();

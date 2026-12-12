@@ -1840,6 +1840,10 @@ impl RoomSession {
         *self.avatar_cb.write().await = Some(cb);
     }
 
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
     async fn leave_and_close(&self) {
         if self.closing.load(Ordering::Acquire) {
             return;
@@ -2642,7 +2646,18 @@ impl RoomManager {
     }
 
     pub async fn leave_room(&self) {
+        self.leave_matching_room(None).await;
+    }
+
+    pub(crate) async fn leave_room_if_current(&self, room: &Arc<RoomSession>) {
+        self.leave_matching_room(Some(room)).await;
+    }
+
+    async fn leave_matching_room(&self, expected: Option<&Arc<RoomSession>>) {
         let mut inner = self.inner.write().await;
+        if expected.is_some_and(|room| !inner.current_room.as_ref().is_some_and(|current| Arc::ptr_eq(current, room))) {
+            return;
+        }
         crate::network::mobile_service::set_foreground_call_service(false, "", "");
         self.close_room_audio_connections().await;
         if let Some(audio) = &inner.audio_manager {

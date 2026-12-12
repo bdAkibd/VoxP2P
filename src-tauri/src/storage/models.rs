@@ -32,3 +32,27 @@ pub struct Message {
 }
 
 pub type ChatMessage = Message;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum DmOperation {
+    Edit { message_id: String, new_content: String },
+    Delete { message_id: String },
+    Ring { room_ticket: String, expires_at_ms: i64 },
+}
+
+impl DmOperation {
+    pub fn message_id(&self) -> Option<&str> {
+        match self {
+            Self::Edit { message_id, .. } | Self::Delete { message_id } => Some(message_id),
+            Self::Ring { .. } => None,
+        }
+    }
+
+    pub fn expires_at_ms(&self) -> Option<i64> {
+        match self {
+            Self::Ring { expires_at_ms, .. } => Some(*expires_at_ms),
+            _ => None,
+        }
+    }
+}
