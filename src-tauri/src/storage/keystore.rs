@@ -103,7 +103,7 @@ mod tests {
             let entry = keyring::Entry::new(TEST_SERVICE, &account_for(&dir)).unwrap();
             let key = read_or_create_key(&entry).unwrap();
             let db = Database::open_encrypted(dir.join("voxp2p.db"), &key).unwrap();
-            let node = NodeManager::new(db.clone()).unwrap();
+            let node = NodeManager::new(db.clone(), dir.clone()).unwrap();
             let profile = db.get_local_profile().unwrap().unwrap();
             let node_id = node.identity_handle().read().unwrap().1.clone();
             assert_eq!(profile.node_id, node_id);

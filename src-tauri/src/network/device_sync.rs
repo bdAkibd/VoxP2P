@@ -516,8 +516,10 @@ mod tests {
     async fn test_qr_import_uses_imported_identity_after_reopening_database() {
         use iroh::{Endpoint, RelayMode, endpoint::presets, protocol::Router};
 
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().to_path_buf();
         let host_db = Database::new_in_memory().unwrap();
-        let host = NodeManager::new(host_db.clone()).unwrap();
+        let host = NodeManager::new(host_db.clone(), directory.join("host")).unwrap();
         let host_key = host.get_secret_key().await;
         let host_id = host_key.public().to_string();
         let approved = SecretKey::generate().public().to_string();
@@ -535,8 +537,6 @@ mod tests {
         );
         let router = Router::builder(endpoint).accept(SYNC_ALPN, handler.clone()).spawn();
 
-        let directory = std::env::temp_dir().join(format!("voxp2p-qr-test-{}", SecretKey::generate().public()));
-        std::fs::create_dir(&directory).unwrap();
         let path = directory.join("voxp2p.db");
         let token = [42; 32];
         let session = Arc::new(SyncHostSession {
@@ -553,7 +553,7 @@ mod tests {
         let db_key = [21; 32];
         {
             let db = Database::open_encrypted(&path, &db_key).unwrap();
-            let recipient = NodeManager::new(db.clone()).unwrap();
+            let recipient = NodeManager::new(db.clone(), directory.clone()).unwrap();
             assert_ne!(recipient.get_node_id().await, host_id);
             recipient.start().await.unwrap();
             let files = FileTransferManager::new(db.clone(), directory.clone());
@@ -571,18 +571,13 @@ mod tests {
             assert_eq!(recipient.get_endpoint().await.unwrap().id().to_string(), host_id);
             manager.stop_device_sync_host(&make_ticket(&addr, &token)).await.unwrap();
             assert!(handler.inner.read().await.is_none());
-            recipient.get_endpoint().await.unwrap().close().await;
+            recipient.stop().await;
         }
         {
             let reopened = Database::open_encrypted(&path, &db_key).unwrap();
-            let restarted = NodeManager::new(reopened).unwrap();
+            let restarted = NodeManager::new(reopened, directory.clone()).unwrap();
             assert_eq!(restarted.get_node_id().await, host_id);
         }
         router.shutdown().await.unwrap();
-        for file in ["voxp2p.db", "voxp2p.db-wal", "voxp2p.db-shm"] {
-            let _ = std::fs::remove_file(directory.join(file));
-        }
-        let _ = std::fs::remove_dir(directory.join("avatars"));
-        let _ = std::fs::remove_dir(directory);
     }
 }

@@ -8,7 +8,7 @@ use crate::network::device_sync::{
 };
 use crate::network::file_transfer::{
     AttachFileResponse, DeviceSyncTicket, DownloadAttachmentResult, FileTransferManager,
-    ImportSyncResult,
+    ImportSyncResult, MAX_INLINE_ATTACHMENT_BYTES,
 };
 use crate::network::node::{NodeManager, NodeStatus, UserProfile};
 use crate::network::room::{RoomGossipMessage, RoomManager, RoomState};
@@ -464,18 +464,57 @@ pub async fn attach_file(
 
 #[tauri::command]
 pub async fn attach_file_bytes(
-    filename: String,
-    bytes: Vec<u8>,
-    chat_id: Option<String>,
-    text: Option<String>,
+    request: tauri::ipc::Request<'_>,
     ft_manager: State<'_, Arc<FileTransferManager>>,
     room_manager: State<'_, RoomManager>,
 ) -> Result<AttachFileResponse, String> {
+    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
+        return Err("Attachment upload requires a binary payload".to_string());
+    };
+    let (meta, data) = decode_attachment_upload(body)?;
     let resp = ft_manager
-        .attach_file_bytes(&filename, bytes, chat_id.clone(), text)
+        .attach_file_bytes(&meta.filename, bytes::Bytes::copy_from_slice(data), meta.chat_id.clone(), meta.text)
         .await?;
-    maybe_broadcast_room_attachment(&room_manager, &chat_id, &resp).await;
+    maybe_broadcast_room_attachment(&room_manager, &meta.chat_id, &resp).await;
     Ok(resp)
+}
+
+#[derive(serde::Deserialize)]
+struct AttachmentUpload {
+    filename: String,
+    chat_id: Option<String>,
+    text: Option<String>,
+}
+
+fn decode_attachment_upload(body: &[u8]) -> Result<(AttachmentUpload, &[u8]), String> {
+    const MAX_METADATA_BYTES: usize = 64 * 1024;
+    let (length, rest) = body.split_first_chunk::<4>()
+        .ok_or_else(|| "Missing attachment metadata length".to_string())?;
+    let length = u32::from_le_bytes(*length) as usize;
+    if length > MAX_METADATA_BYTES {
+        return Err("Attachment metadata exceeds the size limit".to_string());
+    }
+    let (metadata, data) = rest.split_at_checked(length)
+        .ok_or_else(|| "Truncated attachment metadata".to_string())?;
+    if data.len() > MAX_INLINE_ATTACHMENT_BYTES {
+        return Err("Attachment exceeds the 64 MiB limit for binary uploads".to_string());
+    }
+    let metadata = serde_json::from_slice(metadata).map_err(|error| error.to_string())?;
+    Ok((metadata, data))
+}
+
+#[cfg(test)]
+#[test]
+fn binary_attachment_upload_keeps_utf8_metadata_and_raw_bytes() {
+    let metadata = r#"{"filename":"файл.png","chat_id":"group","text":"Текст"}"#.as_bytes();
+    let mut body = (metadata.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(metadata);
+    body.extend_from_slice(&[0, 0x80, 0xff]);
+    let (meta, data) = decode_attachment_upload(&body).unwrap();
+    assert_eq!(meta.filename, "файл.png");
+    assert_eq!(meta.text.as_deref(), Some("Текст"));
+    assert_eq!(data, [0, 0x80, 0xff]);
+    assert!(decode_attachment_upload(&body[..5]).is_err());
 }
 
 #[tauri::command]

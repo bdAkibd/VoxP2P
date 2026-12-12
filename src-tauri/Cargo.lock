@@ -7324,6 +7324,7 @@ name = "voxp2p"
 version = "0.1.0"
 dependencies = [
  "audiopus",
+ "bao-tree",
  "base64 0.22.1",
  "blake3",
  "bytes",
@@ -7353,6 +7354,7 @@ dependencies = [
  "tauri-plugin-barcode-scanner",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tempfile",
  "tokio",
 ]
 

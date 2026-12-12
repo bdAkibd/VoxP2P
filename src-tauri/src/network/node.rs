@@ -10,7 +10,7 @@ use iroh::{
     Endpoint, EndpointAddr, PublicKey, SecretKey, TransportAddr, Watcher,
 };
 pub type NodeAddr = EndpointAddr;
-use iroh_blobs::{store::mem::MemStore, BlobsProtocol};
+use iroh_blobs::{BlobsProtocol, api::Store, store::fs::FsStore};
 use iroh_gossip::net::Gossip;
 use tauri::Emitter;
 
@@ -166,7 +166,7 @@ pub struct InnerNodeState {
     pub endpoint: Option<Endpoint>,
     pub router: Option<Router>,
     pub gossip: Option<Gossip>,
-    pub blobs_store: Option<MemStore>,
+    pub blobs_store: Option<Store>,
     pub dm_handler: DynamicDmHandler,
     pub sync_handler: DynamicSyncHandler,
     pub audio_handler: DynamicAudioHandler,
@@ -183,6 +183,7 @@ pub struct InnerNodeState {
 #[derive(Clone)]
 pub struct NodeManager {
     db: Database,
+    app_data_dir: std::path::PathBuf,
     state: Arc<RwLock<InnerNodeState>>,
     sync_handler: DynamicSyncHandler,
     identity_sync: Arc<std::sync::RwLock<(SecretKey, String)>>,
@@ -191,7 +192,7 @@ pub struct NodeManager {
 }
 
 impl NodeManager {
-    pub fn new(db: Database) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn new(db: Database, app_data_dir: std::path::PathBuf) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (secret_key, profile) = Self::load_or_create_identity(&db)?;
         let sync_handler = DynamicSyncHandler::default();
         let identity_sync = Arc::new(std::sync::RwLock::new((
@@ -232,6 +233,7 @@ impl NodeManager {
 
         Ok(Self {
             db,
+            app_data_dir,
             state: Arc::new(RwLock::new(inner)),
             sync_handler,
             identity_sync,
@@ -320,6 +322,9 @@ impl NodeManager {
     /// and iroh-gossip + iroh-blobs protocols registered.
     pub async fn start(&self) -> Result<(), String> {
         let mut state = self.state.write().await;
+        if matches!(state.status, NodeStatus::Running) {
+            return Ok(());
+        }
         self.bind_and_start_locked(&mut state).await
     }
 
@@ -332,6 +337,24 @@ impl NodeManager {
             .map_err(|e| format!("Failed to load synced identity from DB: {e}"))?;
 
         let mut state = self.state.write().await;
+        Self::stop_locked(&mut state).await;
+
+        state.secret_key = new_secret_key.clone();
+        state.profile = new_profile.clone();
+        if let Ok(mut id_guard) = self.identity_sync.write() {
+            *id_guard = (new_secret_key, new_profile.node_id.clone());
+        }
+
+        self.bind_and_start_locked(&mut state).await?;
+
+        Ok(new_profile.into())
+    }
+
+    pub async fn stop(&self) {
+        Self::stop_locked(&mut *self.state.write().await).await;
+    }
+
+    async fn stop_locked(state: &mut InnerNodeState) {
         if let Some(handle) = state.status_task.take() {
             handle.abort();
         }
@@ -345,17 +368,9 @@ impl NodeManager {
             let _ = ep.close().await;
         }
         *state.handler_endpoint.write().await = None;
+        state.gossip = None;
+        state.blobs_store = None;
         state.status = NodeStatus::Stopped;
-
-        state.secret_key = new_secret_key.clone();
-        state.profile = new_profile.clone();
-        if let Ok(mut id_guard) = self.identity_sync.write() {
-            *id_guard = (new_secret_key, new_profile.node_id.clone());
-        }
-
-        self.bind_and_start_locked(&mut state).await?;
-
-        Ok(new_profile.into())
     }
 
     async fn bind_and_start_locked(&self, state: &mut InnerNodeState) -> Result<(), String> {
@@ -376,6 +391,20 @@ impl NodeManager {
             ..Default::default()
         })
         .await;
+
+        let blobs_store: Store = match FsStore::load(self.app_data_dir.join("blobs")).await {
+            Ok(store) => store.as_ref().clone(),
+            Err(error) => {
+                let message = format!("Failed to open attachment store: {error}");
+                state.status = NodeStatus::Error(message.clone());
+                self.publish_network_status(NodeNetworkStatus {
+                    status: "Error".to_string(),
+                    last_error: Some(message.clone()),
+                    ..Default::default()
+                }).await;
+                return Err(message);
+            }
+        };
 
         #[cfg(target_os = "android")]
         init_android_dns_jni_context();
@@ -418,6 +447,9 @@ impl NodeManager {
                 if let Some(mdns) = mdns_lookup {
                     mdns.shutdown();
                 }
+                if let Err(error) = blobs_store.shutdown().await {
+                    eprintln!("[VoxP2P] Failed to close attachment store: {error}");
+                }
                 let err_msg = format!("Failed to bind iroh endpoint: {e}");
                 eprintln!("[VoxP2P] {err_msg}");
                 state.status = NodeStatus::Error(err_msg.clone());
@@ -431,8 +463,6 @@ impl NodeManager {
             }
         };
 
-        // Initialize iroh-blobs protocol with in-memory store
-        let blobs_store = MemStore::new();
         let blobs = BlobsProtocol::new(&blobs_store, None);
 
         // Initialize iroh-gossip protocol
@@ -492,7 +522,7 @@ impl NodeManager {
         *state.dm_handler.inner.write().await = Some(handler);
     }
 
-    pub async fn get_blobs_store(&self) -> Option<MemStore> {
+    pub async fn get_blobs_store(&self) -> Option<Store> {
         let state = self.state.read().await;
         state.blobs_store.clone()
     }

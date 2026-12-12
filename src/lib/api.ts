@@ -166,16 +166,20 @@ export const api = {
 
   async attachFileBytes(
     filename: string,
-    bytes: Uint8Array | number[],
+    bytes: Uint8Array,
     chatId?: string | null,
     text?: string | null
   ): Promise<AttachFileResponse> {
-    return await invoke<AttachFileResponse>("attach_file_bytes", {
+    const metadata = new TextEncoder().encode(JSON.stringify({
       filename,
-      bytes: Array.from(bytes),
-      chatId: chatId ?? null,
+      chat_id: chatId ?? null,
       text: text ?? null,
-    });
+    }));
+    const payload = new Uint8Array(4 + metadata.length + bytes.length);
+    new DataView(payload.buffer).setUint32(0, metadata.length, true);
+    payload.set(metadata, 4);
+    payload.set(bytes, 4 + metadata.length);
+    return await invoke<AttachFileResponse>("attach_file_bytes", payload);
   },
 
   async downloadAttachment(

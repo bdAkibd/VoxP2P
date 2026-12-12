@@ -24,6 +24,8 @@ tokio = { version = "1", features = ["full"] }
 iroh = "1.4.1"
 iroh-gossip = "0.102.0"
 iroh-blobs = "0.105.0"
+bao-tree = "0.17"
+tempfile = "3"
 socket2 = { version = "0.6", features = ["all"] }
 mdns-sd = "0.21"
 netdev = "0.45"

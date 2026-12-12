@@ -8,14 +8,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use bao_tree::io::BaoContentItem;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, PublicKey};
-use iroh_blobs::store::mem::MemStore;
+use iroh_blobs::api::{Store, blobs::BlobStatus};
 use iroh_blobs::ticket::BlobTicket;
-use iroh_blobs::{BlobFormat, Hash};
+use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ipc::events::TransferProgressPayload;
 pub use crate::network::room::ChatMessageCallback;
@@ -26,6 +28,16 @@ pub const DM_ALPN: &[u8] = b"/p2pchat/dm/1";
 pub const DIRECT_MESSAGE_ALPN: &[u8] = DM_ALPN;
 
 static MSG_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) const MAX_ATTACHMENT_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_INLINE_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+const ENCRYPTED_SYNC_TICKET_PREFIX: &str = "voxp2p-sync:";
+
+async fn pin_blob(store: &Store, category: &str, hash: Hash) -> Result<(), String> {
+    store.tags().set(format!("{category}/{}", hash.to_hex()), HashAndFormat::raw(hash))
+        .await.map_err(|error| error.to_string())
+}
 
 /// Returns a monotonically increasing sequence number to keep burst message IDs collision-free.
 pub fn next_message_seq() -> u64 {
@@ -197,10 +209,22 @@ pub fn sanitize_attachment_filename(name: &str) -> String {
         .next_back()
         .unwrap_or("")
         .trim();
-    if candidate.is_empty() || candidate == "." || candidate == ".." {
+    let safe: String = candidate.chars().map(|ch| {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { ch }
+    }).collect();
+    let safe = safe.trim_end_matches([' ', '.']);
+    if safe.is_empty() {
         "attachment.bin".to_string()
+    } else if safe.len() > 140 {
+        let suffix = safe.rsplit_once('.').map(|(_, ext)| ext)
+            .filter(|ext| !ext.is_empty() && ext.len() <= 16);
+        if let Some(ext) = suffix {
+            format!("{}.{}", &safe[..safe.floor_char_boundary(139 - ext.len())], ext)
+        } else {
+            safe[..safe.floor_char_boundary(140)].to_string()
+        }
     } else {
-        candidate.to_string()
+        safe.to_string()
     }
 }
 
@@ -256,7 +280,7 @@ pub fn detect_mime_type(filename: &str) -> String {
 /// Helper to reliably download an avatar blob from a peer with up to 4 retries and backoff.
 pub async fn download_avatar_blob(
     endpoint: Arc<RwLock<Option<Endpoint>>>,
-    blobs_store: Arc<RwLock<Option<MemStore>>>,
+    blobs_store: Arc<RwLock<Option<Store>>>,
     db: Database,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
     app_data_dir: PathBuf,
@@ -274,8 +298,10 @@ pub async fn download_avatar_blob(
     // If file already exists locally, ensure it is in blobs_store and DB is updated
     if avatar_file.exists() {
         if let Ok(bytes) = tokio::fs::read(&avatar_file).await {
-            if let Some(store) = blobs_store.read().await.clone() {
-                let _ = store.add_bytes(bytes).temp_tag().await;
+            if let Some(store) = blobs_store.read().await.clone()
+                && let Ok(tag) = store.add_bytes(bytes).temp_tag().await
+            {
+                let _ = pin_blob(&store, "avatars", tag.hash()).await;
             }
         }
         let _ = db.handle_profile_handshake(&peer_id, "", Some(&hash_part));
@@ -299,7 +325,9 @@ pub async fn download_avatar_blob(
                 Ok(conn) => {
                     match iroh_blobs::get::request::get_blob(conn, hash_obj).bytes_and_stats().await {
                         Ok((downloaded, _)) => {
-                            let _ = store.add_bytes(downloaded.clone()).temp_tag().await;
+                            if let Ok(tag) = store.add_bytes(downloaded.clone()).temp_tag().await {
+                                let _ = pin_blob(&store, "avatars", tag.hash()).await;
+                            }
                             let _ = tokio::fs::create_dir_all(&avatars_dir).await;
                             let _ = tokio::fs::write(&avatar_file, &downloaded).await;
                             let _ = db.handle_profile_handshake(&peer_id, "", Some(&hash_part));
@@ -402,7 +430,7 @@ pub struct DirectMessageHandler {
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
     app_data_dir: PathBuf,
     endpoint: Arc<RwLock<Option<Endpoint>>>,
-    blobs_store: Arc<RwLock<Option<MemStore>>>,
+    blobs_store: Arc<RwLock<Option<Store>>>,
     outbox_notify: Arc<tokio::sync::Notify>,
     peer_backoff: Arc<RwLock<HashMap<String, PeerBackoffState>>>,
     local_node_id: Arc<RwLock<String>>,
@@ -734,7 +762,7 @@ impl ProtocolHandler for DirectMessageHandler {
 /// offline queue syncing, and peer avatar caching.
 pub struct FileTransferManager {
     endpoint: Arc<RwLock<Option<Endpoint>>>,
-    blobs_store: Arc<RwLock<Option<MemStore>>>,
+    blobs_store: Arc<RwLock<Option<Store>>>,
     pub db: Database,
     app_data_dir: PathBuf,
     local_node_id: Arc<RwLock<String>>,
@@ -807,18 +835,18 @@ impl FileTransferManager {
     pub async fn set_endpoint_and_store(
         &self,
         endpoint: Endpoint,
-        blobs_store: MemStore,
+        blobs_store: Store,
         local_node_id: String,
     ) {
-        // Pre-populate blobs_store with local avatar files so peers can fetch them
+        // Import avatars from installations that stored them only as files.
         let avatars_dir = self.app_data_dir.join("avatars");
         if let Ok(mut entries) = tokio::fs::read_dir(&avatars_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
-                if path.is_file() {
-                    if let Ok(bytes) = tokio::fs::read(&path).await {
-                        let _ = blobs_store.add_bytes(bytes).temp_tag().await;
-                    }
+                if entry.file_type().await.is_ok_and(|kind| kind.is_file())
+                    && let Ok(tag) = blobs_store.add_path(&path).temp_tag().await
+                {
+                    let _ = pin_blob(&blobs_store, "avatars", tag.hash()).await;
                 }
             }
         }
@@ -865,23 +893,21 @@ impl FileTransferManager {
         chat_id: Option<String>,
         text: Option<String>,
     ) -> Result<AttachFileResponse, String> {
-        let path = Path::new(file_path);
-        if !path.exists() {
-            return Err(format!("File does not exist: {file_path}"));
+        let path = tokio::fs::canonicalize(file_path).await.map_err(|error| error.to_string())?;
+        let info = tokio::fs::metadata(&path).await.map_err(|error| error.to_string())?;
+        if !info.is_file() {
+            return Err("Attachment must be a regular file".to_string());
         }
-
-        let filename = path
+        Self::check_attachment_size(info.len())?;
+        let filename = sanitize_attachment_filename(path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("attachment.bin")
-            .to_string();
-
-        let file_bytes = tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("Failed to read file: {e}"))?;
-
-        self.attach_file_bytes(&filename, file_bytes, chat_id, text)
-            .await
+            .unwrap_or("attachment.bin"));
+        let store = self.attachment_store().await?;
+        let tag = tokio::time::timeout(TRANSFER_TIMEOUT, store.add_path(path).temp_tag())
+            .await.map_err(|_| "Attachment import timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+        self.finish_attachment(&store, tag.hash(), filename, chat_id, text).await
     }
 
     /// Imports raw bytes into local `iroh-blobs` store, computes Blake3 hash and ticket,
@@ -890,29 +916,39 @@ impl FileTransferManager {
     pub async fn attach_file_bytes(
         &self,
         filename: &str,
-        file_bytes: Vec<u8>,
+        file_bytes: impl Into<bytes::Bytes>,
         chat_id: Option<String>,
         text: Option<String>,
     ) -> Result<AttachFileResponse, String> {
-        let filename = sanitize_attachment_filename(filename);
-        let size = file_bytes.len() as u64;
-        let mime = detect_mime_type(&filename);
-        eprintln!("[VoxP2P] Attaching file '{filename}' ({size} bytes, mime={mime})");
+        let file_bytes = file_bytes.into();
+        Self::check_attachment_size(file_bytes.len() as u64)?;
+        let store = self.attachment_store().await?;
+        let tag = tokio::time::timeout(TRANSFER_TIMEOUT, store.add_bytes(file_bytes).temp_tag())
+            .await.map_err(|_| "Attachment import timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+        self.finish_attachment(&store, tag.hash(), sanitize_attachment_filename(filename), chat_id, text).await
+    }
 
-        let blobs_store = {
-            let guard = self.blobs_store.read().await;
-            guard
-                .clone()
-                .ok_or_else(|| "Blobs store not initialized".to_string())?
+    fn check_attachment_size(size: u64) -> Result<(), String> {
+        if size > MAX_ATTACHMENT_BYTES {
+            return Err("Attachment exceeds the 512 MiB limit".to_string());
+        }
+        Ok(())
+    }
+
+    async fn attachment_store(&self) -> Result<Store, String> {
+        self.blobs_store.read().await.clone().ok_or_else(|| "Blobs store not initialized".to_string())
+    }
+
+    async fn finish_attachment(
+        &self, store: &Store, hash: Hash, filename: String, chat_id: Option<String>, text: Option<String>,
+    ) -> Result<AttachFileResponse, String> {
+        let BlobStatus::Complete { size } = store.blobs().status(hash).await.map_err(|error| error.to_string())? else {
+            return Err("Attachment import is incomplete".to_string());
         };
-
-        // Add to iroh-blobs store
-        let tag = blobs_store
-            .add_bytes(file_bytes)
-            .temp_tag()
-            .await
-            .map_err(|e| format!("Failed to import blob into store: {e}"))?;
-        let hash = tag.hash();
+        Self::check_attachment_size(size)?;
+        pin_blob(store, "attachments", hash).await?;
+        let mime = detect_mime_type(&filename);
         let hash_str = hash.to_string();
         eprintln!("[VoxP2P] Imported attachment '{filename}' into iroh-blobs (hash={hash_str})");
 
@@ -948,7 +984,7 @@ impl FileTransferManager {
         };
 
         // Save in local SQLite DB
-        let _ = self.db.insert_message(&msg);
+        self.db.insert_message(&msg).map_err(|error| error.to_string())?;
 
         // If registered, invoke chat callback
         if let Some(ref cb) = self.chat_cb {
@@ -1500,11 +1536,16 @@ impl FileTransferManager {
             sanitize_attachment_filename(blob_hash)
         };
 
-        self.app_data_dir.join("downloads").join(safe_name)
+        let hash_part = sanitize_attachment_filename(blob_hash);
+        let stored_name = if safe_name == hash_part {
+            safe_name
+        } else {
+            format!("{hash_part}_{safe_name}")
+        };
+        self.app_data_dir.join("downloads").join(stored_name)
     }
 
-    /// Downloads a blob from a remote peer via `iroh-blobs`, emitting progress events
-    /// `transfer://progress { hash, percent }` to the UI, and saves it to the resolved path.
+    /// Streams an attachment to a temporary file and publishes it after verification.
     pub async fn download_attachment(
         &self,
         node_id: &str,
@@ -1512,179 +1553,200 @@ impl FileTransferManager {
         save_path: &str,
         filename: Option<&str>,
     ) -> Result<DownloadAttachmentResult, String> {
-        const MAX_PREVIEW_BYTES: usize = 20 * 1024 * 1024;
-        let hash = Hash::from_str(blob_hash).map_err(|e| format!("Invalid blob hash: {e}"))?;
-        let target_path = self.resolve_download_path(save_path, blob_hash, filename);
-        eprintln!(
-            "[VoxP2P] Downloading attachment hash={blob_hash} from peer={node_id} -> {}",
-            target_path.display()
-        );
-
-        // 1. Emit start progress
+        let hash = Hash::from_str(blob_hash).map_err(|error| format!("Invalid blob hash: {error}"))?;
+        let canonical_hash = hash.to_hex();
+        let target_path = self.resolve_download_path(save_path, &canonical_hash, filename);
+        let store = self.attachment_store().await?;
         self.emit_progress(blob_hash, 0.0, 0, 0, false).await;
 
-        let blobs_store = {
-            let guard = self.blobs_store.read().await;
-            guard
-                .clone()
-                .ok_or_else(|| "Blobs store not initialized".to_string())?
-        };
+        let size = tokio::time::timeout(TRANSFER_TIMEOUT, self.save_attachment(
+            &store, node_id, hash, blob_hash, &target_path,
+        )).await.map_err(|_| "Attachment download timed out".to_string())??;
 
-        // 2. Check if blob already exists locally in store
-        let local_bytes_opt = blobs_store.blobs().get_bytes(hash).await.ok();
-        let bytes = if let Some(local_bytes) = local_bytes_opt {
-            self.emit_progress(
-                blob_hash,
-                100.0,
-                local_bytes.len() as u64,
-                local_bytes.len() as u64,
-                true,
-            )
-            .await;
-            local_bytes.to_vec()
-        } else {
-            // 3. Connect to sender peer over iroh-blobs ALPN
-            let endpoint = self
-                .endpoint
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| "Endpoint not initialized".to_string())?;
-
-            let target_pk = PublicKey::from_str(node_id)
-                .map_err(|e| format!("Invalid node ID public key: {e}"))?;
-            let addr = EndpointAddr::new(target_pk);
-
-            let conn = endpoint
-                .connect(addr, iroh_blobs::ALPN)
-                .await
-                .map_err(|e| {
-                    eprintln!("[VoxP2P] Blob connect failed for {blob_hash}: {e}");
-                    format!("Failed to connect to peer for blob download: {e}")
-                })?;
-
-            self.emit_progress(blob_hash, 25.0, 0, 0, false).await;
-
-            // 4. Download blob via verified BLAKE3 get_blob
-            let (downloaded, _stats) = iroh_blobs::get::request::get_blob(conn, hash)
-                .bytes_and_stats()
-                .await
-                .map_err(|e| {
-                    eprintln!("[VoxP2P] Blob streaming failed for {blob_hash}: {e}");
-                    format!("Blob streaming failed: {e}")
-                })?;
-
-            self.emit_progress(
-                blob_hash,
-                75.0,
-                downloaded.len() as u64,
-                downloaded.len() as u64,
-                false,
-            )
-            .await;
-
-            // Also import downloaded bytes into local blobs store
-            let _ = blobs_store.add_bytes(downloaded.clone()).temp_tag().await;
-            downloaded.to_vec()
-        };
-
-        // 5. Write completed file to resolved target_path
-        if let Some(parent) = target_path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                eprintln!("[VoxP2P] Failed to create download dir {}: {e}", parent.display());
-                format!("Failed to create destination dir: {e}")
-            })?;
-        }
-
-        tokio::fs::write(&target_path, &bytes).await.map_err(|e| {
-            eprintln!("[VoxP2P] Failed to save attachment to {}: {e}", target_path.display());
-            format!("Failed to save downloaded file: {e}")
-        })?;
-        eprintln!(
-            "[VoxP2P] Saved attachment ({} bytes) to {}",
-            bytes.len(),
-            target_path.display()
-        );
-
-        // 6. Emit completion progress
-        self.emit_progress(
-            blob_hash,
-            100.0,
-            bytes.len() as u64,
-            bytes.len() as u64,
-            true,
-        )
-        .await;
-
-        let resolved_name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("attachment.bin");
-        let data_url = if bytes.len() <= MAX_PREVIEW_BYTES
-            && detect_mime_type(resolved_name).starts_with("image/")
-        {
-            Some(bytes_to_data_url(&bytes, Some(resolved_name)))
+        self.emit_progress(blob_hash, 100.0, size, size, true).await;
+        let name = target_path.file_name().and_then(|name| name.to_str());
+        let data_url = if name.is_some_and(|name| detect_mime_type(name).starts_with("image/")) {
+            self.get_attachment_preview(blob_hash, name).await
         } else {
             None
         };
-
         Ok(DownloadAttachmentResult {
             saved_path: target_path.to_string_lossy().to_string(),
             data_url,
         })
     }
 
-    /// Retrieves a local attachment preview as a Base64 Data URL from `iroh-blobs`
-    /// or `<app_data_dir>/downloads/` without relying on CWD relative paths.
+    async fn save_attachment(
+        &self, store: &Store, node_id: &str, hash: Hash, progress_id: &str, target: &Path,
+    ) -> Result<u64, String> {
+        let parent = target.parent().ok_or_else(|| "Invalid attachment destination".to_string())?;
+        tokio::fs::create_dir_all(parent).await.map_err(|error| error.to_string())?;
+        let status = store.blobs().status(hash).await.map_err(|error| error.to_string())?;
+        let temp = tempfile::Builder::new().prefix(".voxp2p-").tempfile_in(parent)
+            .map_err(|error| format!("Cannot create temporary attachment: {error}"))?;
+        let mut file = tokio::fs::File::from_std(temp.reopen().map_err(|error| error.to_string())?);
+        let (size, fetched) = if let BlobStatus::Complete { size } = status {
+            Self::check_attachment_size(size)?;
+            let mut reader = store.blobs().reader(hash);
+            let mut buffer = vec![0; 64 * 1024];
+            let mut written = 0;
+            let mut hasher = blake3::Hasher::new();
+            let mut last_update = Instant::now();
+            loop {
+                let read = reader.read(&mut buffer).await.map_err(|error| error.to_string())?;
+                if read == 0 { break; }
+                written += read as u64;
+                if written > size {
+                    return Err("Attachment data exceeds the stored size".to_string());
+                }
+                hasher.update(&buffer[..read]);
+                file.write_all(&buffer[..read]).await.map_err(|error| error.to_string())?;
+                self.report_transfer_bytes(progress_id, written, size, &mut last_update).await;
+            }
+            if written != size || hasher.finalize().as_bytes() != hash.as_bytes() {
+                return Err("Stored attachment failed integrity verification".to_string());
+            }
+            (size, false)
+        } else {
+            (self.receive_attachment(node_id, hash, progress_id, &mut file).await?, true)
+        };
+        file.sync_all().await.map_err(|error| error.to_string())?;
+        drop(file);
+
+        let imported = if fetched {
+            // Copy the verified file into the store before publishing the download.
+            let tag = store.add_path(temp.path()).temp_tag().await.map_err(|error| error.to_string())?;
+            if tag.hash() != hash {
+                return Err("Downloaded attachment failed integrity verification".to_string());
+            }
+            Some(tag)
+        } else {
+            None
+        };
+        pin_blob(store, "attachments", hash).await?;
+        drop(imported);
+
+        if let Err(error) = temp.persist_noclobber(target) {
+            if error.error.kind() != std::io::ErrorKind::AlreadyExists
+                || !Self::matches_saved_attachment(target, hash, size).await
+            {
+                return Err(format!("Cannot save attachment: {}", error.error));
+            }
+        }
+        Ok(size)
+    }
+
+    async fn receive_attachment(
+        &self, node_id: &str, hash: Hash, progress_id: &str, file: &mut tokio::fs::File,
+    ) -> Result<u64, String> {
+        use iroh_blobs::{get::fsm, protocol::GetRequest};
+
+        let endpoint = self.endpoint.read().await.clone()
+            .ok_or_else(|| "Endpoint not initialized".to_string())?;
+        let peer = PublicKey::from_str(node_id).map_err(|error| format!("Invalid peer ID: {error}"))?;
+        let conn = endpoint.connect(EndpointAddr::new(peer), iroh_blobs::ALPN).await
+            .map_err(|error| format!("Cannot connect to the attachment sender: {error}"))?;
+        let connected = fsm::start(conn, GetRequest::blob(hash), Default::default()).next().await
+            .map_err(|error| error.to_string())?;
+        let fsm::ConnectedNext::StartRoot(root) = connected.next().await.map_err(|error| error.to_string())? else {
+            return Err("Invalid attachment response".to_string());
+        };
+        let (mut content, size) = root.next().next().await.map_err(|error| error.to_string())?;
+        Self::check_attachment_size(size)?;
+        self.emit_progress(progress_id, 0.0, 0, size, false).await;
+        let mut written = 0;
+        let mut last_update = Instant::now();
+        let end = loop {
+            match content.next().await {
+                fsm::BlobContentNext::More((next, item)) => {
+                    if let BaoContentItem::Leaf(leaf) = item.map_err(|error| error.to_string())? {
+                        let after = written + leaf.data.len() as u64;
+                        if leaf.offset != written || after > size {
+                            return Err("Invalid attachment chunk".to_string());
+                        }
+                        file.write_all(&leaf.data).await.map_err(|error| error.to_string())?;
+                        written = after;
+                        self.report_transfer_bytes(progress_id, written, size, &mut last_update).await;
+                    }
+                    content = next;
+                }
+                fsm::BlobContentNext::Done(end) => break end,
+            }
+        };
+        let fsm::EndBlobNext::Closing(closing) = end.next() else {
+            return Err("Unexpected attachment response".to_string());
+        };
+        closing.next().await.map_err(|error| error.to_string())?;
+        if written != size {
+            return Err("Attachment download ended early".to_string());
+        }
+        Ok(written)
+    }
+
+    async fn report_transfer_bytes(&self, hash: &str, written: u64, size: u64, last_update: &mut Instant) {
+        if written == size || last_update.elapsed() >= Duration::from_millis(100) {
+            let percent = if size == 0 { 0.0 } else { (100.0 * written as f64 / size as f64).min(99.9) as f32 };
+            self.emit_progress(hash, percent, written, size, false).await;
+            *last_update = Instant::now();
+        }
+    }
+
+    async fn matches_saved_attachment(path: &Path, hash: Hash, size: u64) -> bool {
+        let Ok(file) = tokio::fs::File::open(path).await else { return false };
+        if !file.metadata().await.is_ok_and(|info| info.is_file() && info.len() == size) {
+            return false;
+        }
+        let mut reader = file.take(size + 1);
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(read) = reader.read(&mut buffer).await {
+            if read == 0 {
+                return hasher.finalize().as_bytes() == hash.as_bytes();
+            }
+            hasher.update(&buffer[..read]);
+        }
+        false
+    }
+
+    /// Returns only previews whose bytes match the attachment's hash.
     pub async fn get_attachment_preview(
         &self,
         attachment_hash: &str,
         attachment_name: Option<&str>,
     ) -> Option<String> {
-        const MAX_PREVIEW_BYTES: usize = 20 * 1024 * 1024;
-        let hash_trimmed = attachment_hash.trim();
-        if hash_trimmed.is_empty() {
-            return None;
+        let hash = Hash::from_str(attachment_hash.trim()).ok()?;
+
+        if let Some(store) = self.blobs_store.read().await.clone()
+            && let Ok(BlobStatus::Complete { size }) = store.blobs().status(hash).await
+            && size <= MAX_PREVIEW_BYTES
+            && let Ok(bytes) = store.blobs().get_bytes(hash).await
+            && Hash::new(&bytes) == hash
+        {
+            return Some(bytes_to_data_url(&bytes, attachment_name));
         }
 
-        let mut bytes_opt: Option<Vec<u8>> = None;
-
-        if let Some(store) = self.blobs_store.read().await.clone() {
-            if let Ok(hash) = Hash::from_str(hash_trimmed) {
-                if let Ok(b) = store.blobs().get_bytes(hash).await {
-                    if b.len() <= MAX_PREVIEW_BYTES {
-                        bytes_opt = Some(b.to_vec());
-                    } else {
-                        return None;
-                    }
-                }
+        let canonical = hash.to_hex();
+        let mut candidates = vec![self.resolve_download_path("", &canonical, attachment_name)];
+        let directory = self.app_data_dir.join("downloads");
+        if let Some(name) = attachment_name {
+            // Older clients saved downloads by filename alone.
+            candidates.push(directory.join(sanitize_attachment_filename(name)));
+        }
+        candidates.push(directory.join(hash.to_string()));
+        for path in candidates {
+            let Ok(file) = tokio::fs::File::open(path).await else { continue };
+            if !file.metadata().await.is_ok_and(|info| info.is_file()) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes).await.is_ok()
+                && bytes.len() as u64 <= MAX_PREVIEW_BYTES
+                && Hash::new(&bytes) == hash
+            {
+                return Some(bytes_to_data_url(&bytes, attachment_name));
             }
         }
-
-        if bytes_opt.is_none() {
-            let downloads_dir = self.app_data_dir.join("downloads");
-            let mut candidates = Vec::new();
-            if let Some(name) = attachment_name.filter(|n| !n.trim().is_empty()) {
-                candidates.push(downloads_dir.join(sanitize_attachment_filename(name)));
-            }
-            candidates.push(downloads_dir.join(sanitize_attachment_filename(hash_trimmed)));
-
-            for candidate in candidates {
-                if candidate.exists() {
-                    if let Ok(meta) = tokio::fs::metadata(&candidate).await {
-                        if meta.len() > MAX_PREVIEW_BYTES as u64 {
-                            return None;
-                        }
-                    }
-                    if let Ok(b) = tokio::fs::read(&candidate).await {
-                        bytes_opt = Some(b);
-                        break;
-                    }
-                }
-            }
-        }
-
-        bytes_opt.map(|b| bytes_to_data_url(&b, attachment_name))
+        None
     }
 
     /// Automatically fetches and caches peer avatars when an avatar_hash is received during handshake.
@@ -1716,6 +1778,7 @@ impl FileTransferManager {
             .await
             .map_err(|e| format!("Failed to import avatar blob into store: {e}"))?;
         let hash_str = tag.hash().to_string();
+        pin_blob(&blobs_store, "avatars", tag.hash()).await?;
 
         // 2. Save file to app_data_dir/avatars/<hash>.png
         let avatars_dir = self.app_data_dir.join("avatars");
@@ -1852,7 +1915,7 @@ impl FileTransferManager {
         }
     }
 
-    /// Exports contacts and chat history into a serialized JSON blob in iroh-blobs,
+    /// Exports contacts and chat history into an encrypted blob in iroh-blobs,
     /// generating a pairing ticket so a mobile or second device can synchronize history.
     pub async fn sync_devices(&self) -> Result<DeviceSyncTicket, String> {
         let contacts = self.db.get_contacts().map_err(|e| e.to_string())?;
@@ -1871,6 +1934,8 @@ impl FileTransferManager {
         };
 
         let json_bytes = serde_json::to_vec(&package).map_err(|e| e.to_string())?;
+        let key = iroh::SecretKey::generate().to_bytes();
+        let ciphertext = crate::network::device_sync::encrypt_sync_bundle(&key, &json_bytes)?;
 
         let blobs_store = {
             let guard = self.blobs_store.read().await;
@@ -1880,7 +1945,7 @@ impl FileTransferManager {
         };
 
         let tag = blobs_store
-            .add_bytes(json_bytes)
+            .add_bytes(ciphertext)
             .temp_tag()
             .await
             .map_err(|e| format!("Failed to import sync blob into store: {e}"))?;
@@ -1897,7 +1962,8 @@ impl FileTransferManager {
         };
 
         Ok(DeviceSyncTicket {
-            ticket: ticket_str,
+            ticket: format!("{ENCRYPTED_SYNC_TICKET_PREFIX}{}:{ticket_str}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)),
             blob_hash: hash_str,
             contacts_count: contacts.len(),
             messages_count: messages.len(),
@@ -1910,6 +1976,16 @@ impl FileTransferManager {
         let package: DeviceSyncPackage = if ticket_str.trim().starts_with('{') {
             serde_json::from_str(ticket_str).map_err(|e| format!("Invalid sync package JSON: {e}"))?
         } else {
+            let (ticket_str, key) = if let Some(rest) = ticket_str.trim().strip_prefix(ENCRYPTED_SYNC_TICKET_PREFIX) {
+                let (encoded_key, ticket) = rest.split_once(':')
+                    .ok_or_else(|| "Invalid encrypted sync ticket".to_string())?;
+                let key: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(encoded_key).map_err(|_| "Invalid sync key encoding".to_string())?
+                    .try_into().map_err(|_| "Invalid sync key size".to_string())?;
+                (ticket, Some(key))
+            } else {
+                (ticket_str.trim(), None)
+            };
             let ticket = BlobTicket::from_str(ticket_str)
                 .map_err(|e| format!("Invalid sync blob ticket: {e}"))?;
 
@@ -1934,7 +2010,11 @@ impl FileTransferManager {
                 .await
                 .map_err(|e| format!("Failed to download sync blob: {e}"))?;
 
-            serde_json::from_slice(&bytes).map_err(|e| format!("Failed to deserialize sync package: {e}"))?
+            let decoded = match key {
+                Some(key) => crate::network::device_sync::decrypt_sync_bundle(&key, &bytes)?,
+                None => bytes.to_vec(),
+            };
+            serde_json::from_slice(&decoded).map_err(|e| format!("Failed to deserialize sync package: {e}"))?
         };
 
         let (contacts_imported, messages_imported) = self.db
@@ -1955,6 +2035,101 @@ impl FileTransferManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh_blobs::store::mem::MemStore;
+
+    #[tokio::test]
+    async fn test_attachment_survives_process_restart_and_peer_download() {
+        use iroh::{RelayMode, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
+        use iroh_blobs::{BlobsProtocol, store::fs::FsStore};
+
+        const CHILD_DIRECTORY: &str = "VOXP2P_ATTACHMENT_RESTART_TEST_DIRECTORY";
+        const TEST_NAME: &str = "network::file_transfer::tests::test_attachment_survives_process_restart_and_peer_download";
+        const DB_KEY: [u8; 32] = [31; 32];
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY).map(PathBuf::from) {
+            let db = Database::open_encrypted(directory.join("voxp2p.db"), &DB_KEY).unwrap();
+            let store = FsStore::load(directory.join("blobs")).await.unwrap();
+            let files = FileTransferManager::new(db, directory.clone());
+            *files.blobs_store.write().await = Some(store.as_ref().clone());
+            files.attach_file(directory.join("photo.png").to_str().unwrap(), None, None).await.unwrap();
+            store.shutdown().await.unwrap();
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let mut contents = vec![37u8; 256 * 1024];
+        contents[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let hash = Hash::new(&contents);
+        std::fs::write(directory.join("photo.png"), &contents).unwrap();
+        let child = tokio::task::spawn_blocking({
+            let directory = directory.to_owned();
+            move || std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_DIRECTORY, directory)
+                .output()
+                .unwrap()
+        }).await.unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        std::fs::remove_file(directory.join("photo.png")).unwrap();
+
+        let db = Database::open_encrypted(directory.join("voxp2p.db"), &DB_KEY).unwrap();
+        let message = db.get_all_messages().unwrap().pop().unwrap();
+        let hash_text = message.attachment_hash.unwrap();
+        assert_eq!(Hash::from_str(&hash_text).unwrap(), hash);
+        let reopened = FsStore::load(directory.join("blobs")).await.unwrap();
+        let source = FileTransferManager::new(db, directory.to_owned());
+        *source.blobs_store.write().await = Some(reopened.as_ref().clone());
+        assert_eq!(source.get_attachment_preview(&hash_text, Some("photo.png")).await,
+            Some(bytes_to_data_url(&contents, Some("photo.png"))));
+
+        let publisher = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap()
+            .bind().await.unwrap();
+        let publisher_id = publisher.id();
+        let address = publisher.bound_sockets().into_iter()
+            .find(|address| address.is_ipv4() && address.ip().is_loopback()).unwrap();
+        let router = Router::builder(publisher)
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&reopened, None)).spawn();
+
+        let lookup = MemoryLookup::new();
+        lookup.set_endpoint_info(EndpointAddr::new(publisher_id).with_ip_addr(address));
+        let receiver = Endpoint::builder(presets::Minimal)
+            .address_lookup(lookup)
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap()
+            .bind().await.unwrap();
+        let receiver_dir = directory.join("receiver");
+        let received_store = FsStore::load(receiver_dir.join("blobs")).await.unwrap();
+        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = progress.clone();
+        let files = FileTransferManager::with_callbacks(
+            Database::new_in_memory().unwrap(), receiver_dir.clone(),
+            Some(Arc::new(move |event| events.lock().unwrap().push(event.clone()))), None, None,
+        );
+        files.set_endpoint_and_store(receiver.clone(), received_store.as_ref().clone(), receiver.id().to_string()).await;
+        let saved = tokio::time::timeout(Duration::from_secs(30), files.download_attachment(
+            &publisher_id.to_string(), &hash_text, "", Some("photo.png"),
+        )).await.unwrap().unwrap();
+        assert!(Path::new(&saved.saved_path).file_name().unwrap().to_string_lossy().starts_with(&hash.to_hex()));
+        assert_eq!(std::fs::read(&saved.saved_path).unwrap(), contents);
+        let events = progress.lock().unwrap().clone();
+        assert!(events.iter().any(|event| !event.is_complete && event.bytes_downloaded > 0));
+        let last = events.last().unwrap();
+        assert!(last.is_complete);
+        assert_eq!(last.bytes_downloaded, contents.len() as u64);
+
+        files.clear_transport("").await;
+        received_store.shutdown().await.unwrap();
+        router.shutdown().await.unwrap();
+        receiver.close().await;
+        std::fs::remove_file(&saved.saved_path).unwrap();
+        let restored = FsStore::load(receiver_dir.join("blobs")).await.unwrap();
+        *files.blobs_store.write().await = Some(restored.as_ref().clone());
+        let saved_again = files.download_attachment("offline", &hash_text, "", Some("photo.png")).await.unwrap();
+        assert_eq!(std::fs::read(saved_again.saved_path).unwrap(), contents);
+        restored.shutdown().await.unwrap();
+    }
 
     #[test]
     fn test_hash_and_ticket() {
@@ -1989,7 +2164,7 @@ mod tests {
         let ft = FileTransferManager::new(db.clone(), temp_dir.clone());
         let blobs_store = MemStore::new();
 
-        *ft.blobs_store.write().await = Some(blobs_store.clone());
+        *ft.blobs_store.write().await = Some(blobs_store.as_ref().clone());
 
         let res = ft
             .attach_file(&test_file.to_string_lossy(), Some("chat_123".to_string()), Some("Here is the file".to_string()))
@@ -2041,7 +2216,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join("voxp2p_test_sync");
         let ft = FileTransferManager::new(db.clone(), temp_dir);
         let blobs_store = MemStore::new();
-        *ft.blobs_store.write().await = Some(blobs_store);
+        *ft.blobs_store.write().await = Some(blobs_store.as_ref().clone());
 
         // Insert contact and message
         let contact = crate::storage::models::Contact {
@@ -2257,7 +2432,7 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        ft_a.set_endpoint_and_store(ep_a.clone(), MemStore::new(), id_a.clone())
+        ft_a.set_endpoint_and_store(ep_a.clone(), MemStore::new().as_ref().clone(), id_a.clone())
             .await;
         let router_a = Router::builder(ep_a.clone())
             .accept(DM_ALPN, ft_a.create_dm_handler())
@@ -2284,7 +2459,7 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        ft_b.set_endpoint_and_store(ep_b.clone(), MemStore::new(), id_b.clone())
+        ft_b.set_endpoint_and_store(ep_b.clone(), MemStore::new().as_ref().clone(), id_b.clone())
             .await;
         let router_b = Router::builder(ep_b.clone())
             .accept(DM_ALPN, ft_b.create_dm_handler())
@@ -2403,7 +2578,7 @@ mod tests {
             .await
             .unwrap();
         let node_id = ep.id().to_string();
-        ft.set_endpoint_and_store(ep.clone(), store.clone(), node_id)
+        ft.set_endpoint_and_store(ep.clone(), store.as_ref().clone(), node_id)
             .await;
 
         let png_bytes = b"\x89PNG\r\n\x1a\nfake_png_data".to_vec();
@@ -2438,6 +2613,8 @@ mod tests {
             .await
             .expect("preview should fall back to app_data_dir/downloads");
         assert_eq!(disk_preview, preview);
+        std::fs::write(downloads_dir.join("photo.png"), b"different contents").unwrap();
+        assert!(ft_disk.get_attachment_preview(&resp.attachment_hash, Some("photo.png")).await.is_none());
 
         let _ = ep.close().await;
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2451,11 +2628,11 @@ mod tests {
 
         assert_eq!(
             ft.resolve_download_path("./downloads/pic.png", "abc123", Some("pic.png")),
-            temp_dir.join("downloads").join("pic.png")
+            temp_dir.join("downloads").join("abc123_pic.png")
         );
         assert_eq!(
             ft.resolve_download_path("", "abc123", Some("folder/doc.pdf")),
-            temp_dir.join("downloads").join("doc.pdf")
+            temp_dir.join("downloads").join("abc123_doc.pdf")
         );
         assert_eq!(
             ft.resolve_download_path("", "abc123", None),

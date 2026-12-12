@@ -206,7 +206,7 @@ pub fn run() {
                     db_path.display()
                 )
             })?;
-            let node_manager = NodeManager::new(db.clone())
+            let node_manager = NodeManager::new(db.clone(), app_data_dir.clone())
                 .map_err(|e| format!("Failed to initialize node identity: {e}"))?;
             let room_manager = RoomManager::new(
                 node_manager.clone(),

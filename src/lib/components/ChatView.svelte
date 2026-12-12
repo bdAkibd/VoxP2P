@@ -451,6 +451,9 @@
       if (filePath && filePath.trim().length > 0) {
         resp = await api.attachFile(filePath, activeChatId, `Shared file: ${file.name}`);
       } else {
+        if (file.size > 64 * 1024 * 1024) {
+          throw new Error("Attachment exceeds the 64 MiB limit for binary uploads");
+        }
         const buf = await file.arrayBuffer();
         resp = await api.attachFileBytes(
           file.name,
