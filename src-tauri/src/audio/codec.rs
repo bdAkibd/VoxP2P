@@ -1,5 +1,5 @@
 use audiopus::{
-    coder::{Decoder, Encoder},
+    coder::{Decoder, Encoder, GenericCtl},
     packet::Packet,
     Application, Bitrate, Channels, MutSignals, SampleRate,
 };
@@ -39,7 +39,7 @@ pub struct AudioEncoder {
 }
 
 impl AudioEncoder {
-    /// Creates a new Opus encoder with VoIP application mode, 32kbps bitrate, and in-band FEC enabled.
+    /// Creates a new Opus encoder with VoIP application mode and 32kbps bitrate.
     pub fn new() -> Result<Self, String> {
         Self::with_config(AudioCodecConfig::default())
     }
@@ -68,10 +68,10 @@ impl AudioEncoder {
             .set_bitrate(Bitrate::BitsPerSecond(config.bitrate as i32))
             .map_err(|e| format!("Failed to set Opus bitrate: {e}"))?;
 
-        // Enable in-band FEC for packet loss resilience
+        // The jitter buffer conceals losses with PLC.
         encoder
-            .set_inband_fec(true)
-            .map_err(|e| format!("Failed to enable in-band FEC: {e}"))?;
+            .set_inband_fec(false)
+            .map_err(|e| format!("Failed to disable in-band FEC: {e}"))?;
 
         Ok(Self { encoder, config })
     }
@@ -100,6 +100,10 @@ pub struct AudioDecoder {
 }
 
 impl AudioDecoder {
+    pub(super) fn reset(&mut self) -> Result<(), String> {
+        self.decoder.reset_state().map_err(|error| error.to_string())
+    }
+
     /// Creates a new Opus decoder for 48kHz mono audio.
     pub fn new() -> Result<Self, String> {
         Self::with_sample_rate_and_channels(SampleRate::Hz48000, Channels::Mono)

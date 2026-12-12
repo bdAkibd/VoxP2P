@@ -629,7 +629,6 @@
   async function handleVadThresholdChange(threshold: number) {
     vadThreshold = threshold;
     try {
-      await api.setVadThreshold(threshold);
       await api.setAppSetting("vad_threshold", threshold.toString());
     } catch (err) {
       console.error("Failed to set VAD threshold:", err);
@@ -639,13 +638,11 @@
   async function handleInputDeviceChange(name: string) {
     selectedInput = name;
     await api.setInputDevice(name);
-    await api.setAppSetting("input_device", name);
   }
 
   async function handleOutputDeviceChange(name: string) {
     selectedOutput = name;
     await api.setOutputDevice(name);
-    await api.setAppSetting("output_device", name);
   }
 
   async function handleMicGainChange(gain: number) {
@@ -660,7 +657,6 @@
 
   async function handleToggleRnnoise() {
     rnnoiseEnabled = !rnnoiseEnabled;
-    await api.setRNNoise(rnnoiseEnabled);
     await api.setAppSetting("rnnoise_enabled", rnnoiseEnabled ? "true" : "false");
   }
 

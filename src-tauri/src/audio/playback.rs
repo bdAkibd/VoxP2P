@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
+use ringbuf::{HeapRb, traits::*};
 
 use super::capture::AudioDeviceInfo;
 use super::mixer::AudioMixer;
 use super::codec::OPUS_SAMPLE_RATE;
 use super::resample::MonoResampler;
-use super::stream::{Direction, device_changed, needs_restart, select_device};
+use super::stream::{Direction, StreamWorker, device_changed, needs_restart, select_device};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +78,7 @@ pub struct AudioPlaybackPipeline {
     pub mixer: Arc<AudioMixer>,
     is_running: Arc<AtomicBool>,
     stream: Option<cpal::Stream>,
+    worker: Option<StreamWorker>,
     active_device: Option<cpal::DeviceId>,
 }
 
@@ -87,6 +89,7 @@ impl AudioPlaybackPipeline {
             mixer,
             is_running: Arc::new(AtomicBool::new(false)),
             stream: None,
+            worker: None,
             active_device: None,
         }
     }
@@ -124,7 +127,7 @@ impl AudioPlaybackPipeline {
         let running = Arc::new(AtomicBool::new(true));
         let format = default_config.sample_format();
         let stream_config: cpal::StreamConfig = default_config.into();
-        let stream = match format {
+        let (stream, worker) = match format {
             cpal::SampleFormat::F32 => self.build_stream::<f32>(&device, stream_config, &running),
             cpal::SampleFormat::I16 => self.build_stream::<i16>(&device, stream_config, &running),
             cpal::SampleFormat::U16 => self.build_stream::<u16>(&device, stream_config, &running),
@@ -135,12 +138,13 @@ impl AudioPlaybackPipeline {
         self.active_device = device.id().ok();
         self.is_running = running;
         self.stream = Some(stream);
+        self.worker = Some(worker);
         Ok(())
     }
 
     fn build_stream<T>(
         &self, device: &cpal::Device, config: cpal::StreamConfig, running: &Arc<AtomicBool>,
-    ) -> Result<cpal::Stream, String>
+    ) -> Result<(cpal::Stream, StreamWorker), String>
     where
         T: cpal::SizedSample + cpal::FromSample<f32>,
     {
@@ -148,52 +152,71 @@ impl AudioPlaybackPipeline {
         if channels == 0 {
             return Err("Output device reports zero channels".to_string());
         }
-        let mut resampler = MonoResampler::new(OPUS_SAMPLE_RATE, config.sample_rate.into())?;
+        let mut resampler = MonoResampler::new(OPUS_SAMPLE_RATE, config.sample_rate)?;
         let mixer = self.mixer.clone();
-        let mut peer_levels = HashMap::new();
-        let mut cursor = 0;
-        let mut was_deafened = false;
+        let period = (config.sample_rate as usize / 200).max(1);
+        let target = Arc::new(AtomicUsize::new(period * 4));
+        let worker_target = target.clone();
+        let (mut producer, mut consumer) = HeapRb::new(period * 40).split();
+        let worker_mixer = mixer.clone();
+        let worker_running = running.clone();
+        let worker = StreamWorker::spawn("voxp2p-mixer", move |stop| {
+            let mut peer_levels = HashMap::new();
+            let mut was_deafened = false;
+            while !stop.load(Ordering::Acquire) && worker_running.load(Ordering::Acquire) {
+                if producer.occupied_len() >= worker_target.load(Ordering::Relaxed) {
+                    std::thread::park();
+                    continue;
+                }
+                let deafened = worker_mixer.is_deafened();
+                if deafened != was_deafened {
+                    resampler.reset();
+                    was_deafened = deafened;
+                }
+                peer_levels.clear();
+                worker_mixer.mix_output(&mut resampler.input, &mut peer_levels);
+                let Ok(samples) = resampler.process() else {
+                    worker_running.store(false, Ordering::Release);
+                    break;
+                };
+                producer.push_slice(samples);
+            }
+        })?;
+        let wake = worker.thread();
         let callback_running = running.clone();
         let error_running = running.clone();
-        device.build_output_stream(
+        let stream = device.build_output_stream(
             config,
             move |data: &mut [T], _| {
+                target.fetch_max((data.len() / channels + period).min(period * 38), Ordering::Relaxed);
                 if !callback_running.load(Ordering::Acquire) {
                     data.fill(T::EQUILIBRIUM);
                     return;
                 }
                 let deafened = mixer.is_deafened();
-                if deafened != was_deafened {
-                    resampler.reset();
-                    cursor = 0;
-                    was_deafened = deafened;
+                if deafened {
+                    consumer.clear();
+                    data.fill(T::EQUILIBRIUM);
+                    wake.unpark();
+                    return;
                 }
                 let mut frames = data.chunks_exact_mut(channels);
                 for frame in frames.by_ref() {
-                    while cursor == resampler.converted().len() {
-                        peer_levels.clear();
-                        mixer.mix_output(&mut resampler.input, &mut peer_levels);
-                        if resampler.process().is_err() {
-                            callback_running.store(false, Ordering::Release);
-                            data.fill(T::EQUILIBRIUM);
-                            return;
-                        }
-                        cursor = 0;
-                    }
-                    let sample = if deafened { 0.0 } else { resampler.converted()[cursor] };
+                    let sample = consumer.try_pop().unwrap_or(0.0);
                     // CPAL integer conversions use the half-open normalized PCM range.
                     frame.fill(T::from_sample(sample.clamp(-1.0, 1.0 - f32::EPSILON / 2.0)));
-                    cursor += 1;
                 }
                 frames.into_remainder().fill(T::EQUILIBRIUM);
+                wake.unpark();
             },
             move |error| {
-                if needs_restart(error.kind()) && error_running.swap(false, Ordering::AcqRel) {
-                    eprintln!("Audio playback stream error: {error}");
+                if needs_restart(error.kind()) {
+                    error_running.store(false, Ordering::Release);
                 }
             },
             None,
-        ).map_err(|error| format!("Failed to build playback stream: {error}"))
+        ).map_err(|error| format!("Failed to build playback stream: {error}"))?;
+        Ok((stream, worker))
     }
 
     pub(super) fn recover_stream(&mut self, check_device: bool) -> Result<(), String> {
@@ -209,6 +232,7 @@ impl AudioPlaybackPipeline {
     pub fn stop(&mut self) {
         self.is_running.store(false, Ordering::Release);
         self.stream = None;
+        self.worker = None;
         self.active_device = None;
     }
 }

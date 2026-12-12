@@ -20,10 +20,10 @@ use crate::network::node::{NodeAddr, NodeManager};
 use crate::storage::db::Database;
 use crate::storage::models::{Contact, Message};
 
-pub const AUDIO_ALPN: &[u8] = b"/p2pchat/audio/2";
-const AUDIO_WIRE_VERSION: u8 = 2;
+pub const AUDIO_ALPN: &[u8] = b"/p2pchat/audio/3";
+const AUDIO_WIRE_VERSION: u8 = 3;
 const MAX_OPUS_PACKET_BYTES: usize = 1275;
-const AUDIO_FIXED_HEADER_BYTES: usize = 2 + 32 + 4;
+const AUDIO_FIXED_HEADER_BYTES: usize = 2 + 32 + 8 + 4;
 const MAX_AUDIO_DATAGRAM_BYTES: usize = AUDIO_FIXED_HEADER_BYTES + 32 + MAX_OPUS_PACKET_BYTES;
 const MAX_AUDIO_PACKETS_PER_SECOND: u16 = 100;
 const HOST_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -433,6 +433,7 @@ fn open_gossip(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPacket {
     pub sender_id: String,
+    pub session: u64,
     pub seq: u64,
     pub opus_data: Vec<u8>,
 }
@@ -441,6 +442,7 @@ impl AudioPacket {
     pub fn new(sender_id: String, seq: u64, opus_data: Vec<u8>) -> Self {
         Self {
             sender_id,
+            session: 0,
             seq,
             opus_data,
         }
@@ -480,6 +482,7 @@ impl AudioRateLimit {
 fn encode_audio_datagram(
     topic: &[u8; 32],
     route: AudioRoute,
+    session: u64,
     seq: u64,
     opus: &[u8],
 ) -> Result<Vec<u8>, String> {
@@ -495,6 +498,7 @@ fn encode_audio_datagram(
     let mut bytes = Vec::with_capacity(AUDIO_FIXED_HEADER_BYTES + key.map_or(0, |_| 32) + opus.len());
     bytes.extend_from_slice(&[AUDIO_WIRE_VERSION, kind]);
     bytes.extend_from_slice(topic);
+    bytes.extend_from_slice(&session.to_be_bytes());
     bytes.extend_from_slice(&(seq as u32).to_be_bytes());
     if let Some(key) = key {
         bytes.extend_from_slice(key.as_bytes());
@@ -506,7 +510,7 @@ fn encode_audio_datagram(
 fn decode_audio_datagram<'a>(
     topic: &[u8; 32],
     bytes: &'a [u8],
-) -> Result<(AudioRoute, u64, &'a [u8]), String> {
+) -> Result<(AudioRoute, u64, u64, &'a [u8]), String> {
     let invalid = || "invalid audio datagram".to_string();
     if bytes.len() > MAX_AUDIO_DATAGRAM_BYTES {
         return Err(invalid());
@@ -515,7 +519,8 @@ fn decode_audio_datagram<'a>(
     if header[0] != AUDIO_WIRE_VERSION || &header[2..34] != topic {
         return Err(invalid());
     }
-    let seq = u32::from_be_bytes(header[34..].try_into().map_err(|_| invalid())?) as u64;
+    let session = u64::from_be_bytes(header[34..42].try_into().map_err(|_| invalid())?);
+    let seq = u32::from_be_bytes(header[42..].try_into().map_err(|_| invalid())?) as u64;
     let (route, opus) = match header[1] {
         0 => (AudioRoute::Direct, payload),
         1 | 2 => {
@@ -530,7 +535,7 @@ fn decode_audio_datagram<'a>(
     if opus.is_empty() || opus.len() > MAX_OPUS_PACKET_BYTES {
         return Err(invalid());
     }
-    Ok((route, seq, opus))
+    Ok((route, session, seq, opus))
 }
 
 // ============================================================================
@@ -1706,7 +1711,7 @@ impl RoomSession {
             return Err(format!("audio datagram from non-member {from_node}"));
         }
         let from = PublicKey::from_str(from_node).map_err(|e| e.to_string())?;
-        let (route, seq, opus) = decode_audio_datagram(&self.gossip_topic, raw_data)?;
+        let (route, session, seq, opus) = decode_audio_datagram(&self.gossip_topic, raw_data)?;
         let (origin, target) = match route {
             AudioRoute::Direct => (from, None),
             AudioRoute::RelayRequest(target) => {
@@ -1729,17 +1734,20 @@ impl RoomSession {
                 (origin, None)
             }
         };
+        if state.presence.get(&origin.to_string()).is_some_and(|presence| presence.joined_at != session) {
+            return Err("Audio datagram belongs to a different sender session".to_string());
+        }
         if !self.audio_rate_limit.lock().await.admit(Instant::now(), origin, target) {
             return Err("audio rate limit exceeded".to_string());
         }
         if let Some(target) = target.filter(|id| id.to_string() != self.local_node_id) {
-            let frame = encode_audio_datagram(&self.gossip_topic, AudioRoute::Forwarded(origin), seq, opus)?;
+            let frame = encode_audio_datagram(&self.gossip_topic, AudioRoute::Forwarded(origin), session, seq, opus)?;
             self.forwarded_datagram_tx
                 .send((target.to_string(), frame))
                 .map_err(|_| "audio forwarder is unavailable".to_string())?;
             return Ok(None);
         }
-        Ok(Some(AudioPacket::new(origin.to_string(), seq, opus.to_vec())))
+        Ok(Some(AudioPacket { sender_id: origin.to_string(), session, seq, opus_data: opus.to_vec() }))
     }
 
     pub async fn is_room_member(&self, node_id: &str) -> bool {
@@ -1761,7 +1769,7 @@ impl RoomSession {
         } else {
             (target_id.to_string(), AudioRoute::Direct)
         };
-        let bytes = encode_audio_datagram(&self.gossip_topic, route, seq, &opus_data)?;
+        let bytes = encode_audio_datagram(&self.gossip_topic, route, self.join_timestamp, seq, &opus_data)?;
         Ok((destination, bytes))
     }
 
@@ -2093,15 +2101,18 @@ impl RoomManager {
         self.recv_audio_packets.fetch_add(1, Ordering::Relaxed);
         self.log_audio_stats_if_needed().await;
 
-        let room = match self.get_current_room().await {
-            Some(r) => r,
-            None => return,
-        };
+        let inner = self.inner.read().await;
+        let Some(room) = &inner.current_room else { return };
 
         match room.handle_incoming_datagram(sender_id, raw_data).await {
             Ok(Some(packet)) => {
-                if let Some(ref am) = self.get_audio_manager().await {
-                    let _ = am.handle_incoming_audio_packet(&packet);
+                let state = room.state.read().await;
+                if let Some(am) = &inner.audio_manager {
+                    if state.get_peer(&packet.sender_id).is_some()
+                        && state.presence.get(&packet.sender_id).is_none_or(|presence| presence.joined_at == packet.session)
+                    {
+                        let _ = am.handle_incoming_audio_packet(&packet);
+                    }
                 }
             }
             Ok(None) => {}
@@ -2109,11 +2120,11 @@ impl RoomManager {
         }
     }
 
-    pub async fn broadcast_audio(&self, seq: u64, opus_data: Vec<u8>) {
-        let room = match self.get_current_room().await {
-            Some(r) => r,
-            None => return,
-        };
+    async fn broadcast_audio(&self, room: &Arc<RoomSession>, seq: u64, opus_data: Vec<u8>) {
+        let inner = self.inner.read().await;
+        if !inner.current_room.as_ref().is_some_and(|active| Arc::ptr_eq(active, room)) {
+            return;
+        }
 
         let datagrams = room.broadcast_audio_frame(seq, &opus_data).await;
         if datagrams.is_empty() {
@@ -2125,6 +2136,7 @@ impl RoomManager {
             self.send_audio_datagram(conns.get(&dest_id), bytes);
         }
         drop(conns);
+        drop(inner);
         self.log_audio_stats_if_needed().await;
     }
 
@@ -2343,6 +2355,9 @@ impl RoomManager {
         };
 
         if let Some(existing) = &inner.current_room {
+            if let Some(audio) = &inner.audio_manager {
+                audio.set_packet_sender(None);
+            }
             existing.leave_and_close().await;
         }
         self.close_room_audio_connections().await;
@@ -2511,17 +2526,26 @@ impl RoomManager {
 
         // Wire packet sender from audio manager if available
         if let Some(ref am) = inner.audio_manager {
-            let rm_sender = self.clone();
+            let (send_frames, mut frames) = tokio::sync::mpsc::channel(4);
+            let drops = self.dropped_audio_packets.clone();
             let packet_sender: AudioPacketSender = Arc::new(move |seq, opus_data| {
-                let rm = rm_sender.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        rm.broadcast_audio(seq, opus_data).await;
-                    });
-                } else {
-                    tauri::async_runtime::spawn(async move {
-                        rm.broadcast_audio(seq, opus_data).await;
-                    });
+                if send_frames.try_send((seq, opus_data)).is_err() {
+                    drops.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let room = session.clone();
+            let manager = self.clone();
+            let mut cancel = room.cancel_tx.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.recv() => break,
+                        frame = frames.recv() => {
+                            let Some((seq, opus)) = frame else { break };
+                            manager.broadcast_audio(&room, seq, opus).await;
+                        }
+                    }
                 }
             });
             am.set_packet_sender(Some(packet_sender));
@@ -3101,12 +3125,13 @@ mod tests {
                 .await.unwrap().unwrap();
             assert_eq!(decoded.sender_id, peer_a_id);
             assert_eq!(decoded.seq, 1);
+            assert_eq!(decoded.session, peer_a_session.join_timestamp);
             assert_eq!(decoded.opus_data, opus_data);
 
             assert!(peer_b_session.handle_incoming_datagram(&peer_a_id, &forwarded_payload).await.is_err());
             let outsider = SecretKey::generate().public();
             let invalid_target = encode_audio_datagram(
-                &host_session.gossip_topic, AudioRoute::RelayRequest(outsider), 2, &opus_data,
+                &host_session.gossip_topic, AudioRoute::RelayRequest(outsider), 1, 2, &opus_data,
             ).unwrap();
             assert!(host_session.handle_incoming_datagram(&peer_a_id, &invalid_target).await.is_err());
             assert!(forwarded_rx.try_recv().is_err());
@@ -3501,7 +3526,7 @@ mod tests {
                 is_deafened: false,
             });
 
-            let raw = encode_audio_datagram(&session.gossip_topic, AudioRoute::Direct, 7, &[1, 2, 3])
+            let raw = encode_audio_datagram(&session.gossip_topic, AudioRoute::Direct, 4, 7, &[1, 2, 3])
                 .unwrap();
             let decoded = session
                 .handle_incoming_datagram(&member_id, &raw)

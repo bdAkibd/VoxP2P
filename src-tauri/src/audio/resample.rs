@@ -50,7 +50,7 @@ impl MonoResampler {
         Ok(self.converted())
     }
 
-    pub fn converted(&self) -> &[f32] {
+    fn converted(&self) -> &[f32] {
         if self.filter.is_some() {
             &self.output[..self.written]
         } else {

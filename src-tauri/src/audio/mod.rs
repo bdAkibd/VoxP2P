@@ -46,6 +46,7 @@ pub struct AudioManager {
     levels_cancel: Arc<AtomicBool>,
     is_mic_test_active: Arc<AtomicBool>,
     is_meter_active: Arc<AtomicBool>,
+    is_room_active: Arc<AtomicBool>,
     local_node_id: Arc<RwLock<String>>,
 }
 
@@ -99,6 +100,7 @@ impl AudioManager {
             levels_cancel: Arc::new(AtomicBool::new(false)),
             is_mic_test_active: Arc::new(AtomicBool::new(false)),
             is_meter_active: Arc::new(AtomicBool::new(false)),
+            is_room_active: Arc::new(AtomicBool::new(false)),
             local_node_id: Arc::new(RwLock::new("local_node".to_string())),
         })
     }
@@ -120,11 +122,28 @@ impl AudioManager {
 
     pub fn set_packet_sender(&self, sender: Option<AudioPacketSender>) {
         if let Ok(cap) = self.capture.lock() {
+            self.is_room_active.store(sender.is_some(), Ordering::Release);
             cap.set_packet_sender(sender);
+        }
+        self.refresh_stream_demand();
+    }
+
+    fn wants_playback(&self) -> bool {
+        self.is_room_active.load(Ordering::Acquire) || self.is_mic_test_active.load(Ordering::Acquire)
+    }
+
+    fn wants_capture(&self) -> bool {
+        self.wants_playback() || self.is_meter_active.load(Ordering::Acquire)
+    }
+
+    fn refresh_stream_demand(&self) {
+        let generation = self.recovery_generation.load(Ordering::Acquire);
+        for error in self.recover_streams(false, generation).into_iter().flatten() {
+            eprintln!("[VoxP2P] Audio device: {error}");
         }
     }
 
-    /// Starts capture and playback, stream recovery, and audio level reporting.
+    /// Starts stream recovery and level reporting. Hardware starts on demand.
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         if self.is_running.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -158,10 +177,26 @@ impl AudioManager {
         let active = || self.is_running.load(Ordering::Acquire)
             && self.recovery_generation.load(Ordering::Acquire) == generation;
         let capture_error = self.capture.lock().ok().and_then(|mut capture| {
-            active().then(|| capture.recover_stream(check_device).err()).flatten()
+            if !active() {
+                return None;
+            }
+            if self.wants_capture() {
+                capture.recover_stream(check_device).err()
+            } else {
+                capture.stop();
+                None
+            }
         });
         let playback_error = self.playback.lock().ok().and_then(|mut playback| {
-            active().then(|| playback.recover_stream(check_device).err()).flatten()
+            if !active() {
+                return None;
+            }
+            if self.wants_playback() {
+                playback.recover_stream(check_device).err()
+            } else {
+                playback.stop();
+                None
+            }
         });
         [capture_error, playback_error]
     }
@@ -205,11 +240,16 @@ impl AudioManager {
         let mixer = self.mixer.clone();
         let local_node_id = self.local_node_id.clone();
         let levels_cb = self.levels_callback.clone();
+        let is_room = self.is_room_active.clone();
+        let is_meter = self.is_meter_active.clone();
 
         let task_fn = async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
             while !levels_cancel.load(Ordering::Acquire) {
                 interval.tick().await;
+                if !is_room.load(Ordering::Acquire) && !is_meter.load(Ordering::Acquire) {
+                    continue;
+                }
 
                 let mut levels_map = HashMap::new();
 
@@ -315,12 +355,16 @@ impl AudioManager {
             .capture
             .lock()
             .map_err(|e| format!("Capture lock poisoned: {e}"))?;
-        if let Ok(mut conf) = cap.config.write() {
-            conf.device_id = name.map(|s| s.to_string());
+        let changed = cap.config.read().map_err(|error| error.to_string())?.device_id.as_deref() != name;
+        if self.is_running.load(Ordering::Acquire) && self.wants_capture()
+            && (changed || !cap.is_running())
+        {
+            if let Err(error) = cap.start(name) {
+                let _ = cap.recover_stream(false);
+                return Err(error);
+            }
         }
-        if self.is_running.load(Ordering::Acquire) {
-            cap.start(name)?;
-        }
+        cap.config.write().map_err(|error| error.to_string())?.device_id = name.map(str::to_owned);
         Ok(())
     }
 
@@ -329,12 +373,16 @@ impl AudioManager {
             .playback
             .lock()
             .map_err(|e| format!("Playback lock poisoned: {e}"))?;
-        if let Ok(mut conf) = play.config.write() {
-            conf.device_id = name.map(|s| s.to_string());
+        let changed = play.config.read().map_err(|error| error.to_string())?.device_id.as_deref() != name;
+        if self.is_running.load(Ordering::Acquire) && self.wants_playback()
+            && (changed || !play.is_running())
+        {
+            if let Err(error) = play.start(name) {
+                let _ = play.recover_stream(false);
+                return Err(error);
+            }
         }
-        if self.is_running.load(Ordering::Acquire) {
-            play.start(name)?;
-        }
+        play.config.write().map_err(|error| error.to_string())?.device_id = name.map(str::to_owned);
         Ok(())
     }
 
@@ -412,20 +460,11 @@ impl AudioManager {
 
     pub fn set_mic_test(&self, enabled: bool) {
         self.mixer.set_mic_test(enabled);
-        if let Ok(mut cap) = self.capture.lock() {
+        if let Ok(cap) = self.capture.lock() {
             cap.set_mic_test(enabled);
-            if enabled && !cap.is_running() {
-                let _ = cap.recover_stream(false);
-            }
-        }
-        if enabled {
-            if let Ok(mut play) = self.playback.lock() {
-                if !play.is_running() {
-                    let _ = play.recover_stream(false);
-                }
-            }
         }
         self.is_mic_test_active.store(enabled, Ordering::Release);
+        self.refresh_stream_demand();
     }
 
     pub fn is_mic_test_active(&self) -> bool {
@@ -434,13 +473,7 @@ impl AudioManager {
 
     pub fn set_meter_active(&self, active: bool) {
         self.is_meter_active.store(active, Ordering::Release);
-        if active {
-            if let Ok(mut cap) = self.capture.lock() {
-                if !cap.is_running() {
-                    let _ = cap.recover_stream(false);
-                }
-            }
-        }
+        self.refresh_stream_demand();
     }
 
     pub fn is_meter_active(&self) -> bool {
@@ -563,7 +596,13 @@ mod tests {
             mgr.set_local_node_id("my_node");
             mgr.spawn_levels_task();
 
-            // Wait for 130ms (at least 2 ticks of 50ms)
+            tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+            assert_eq!(called.load(Ordering::SeqCst), 0);
+            assert!(!mgr.wants_capture());
+            assert!(!mgr.wants_playback());
+            mgr.set_meter_active(true);
+            assert!(mgr.wants_capture());
+            assert!(!mgr.wants_playback());
             tokio::time::sleep(std::time::Duration::from_millis(130)).await;
 
             mgr.stop();

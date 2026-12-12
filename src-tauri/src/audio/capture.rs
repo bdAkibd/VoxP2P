@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use nnnoiseless::DenoiseState;
 use serde::{Deserialize, Serialize};
+use ringbuf::{HeapRb, traits::*};
 
 use super::codec::{AudioEncoder, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
 use super::mixer::compute_rms_level;
 use super::resample::MonoResampler;
-use super::stream::{Direction, device_changed, needs_restart, select_device};
+use super::stream::{Direction, StreamWorker, device_changed, needs_restart, select_device};
 
 pub const RNNOISE_CHUNK_SAMPLES: usize = 480; // 10ms at 48kHz
 pub const VAD_HANGOVER_FRAMES: u32 = 10; // 200ms hangover after speech stops
@@ -148,6 +149,7 @@ pub struct AudioCapturePipeline {
     loopback_sender: Arc<RwLock<Option<AudioLoopbackSender>>>,
     local_node_id: Arc<RwLock<String>>,
     stream: Option<cpal::Stream>,
+    worker: Option<StreamWorker>,
     active_device: Option<cpal::DeviceId>,
 }
 
@@ -179,6 +181,7 @@ impl AudioCapturePipeline {
             loopback_sender: Arc::new(RwLock::new(None)),
             local_node_id: Arc::new(RwLock::new("local_node".to_string())),
             stream: None,
+            worker: None,
             active_device: None,
         }
     }
@@ -254,92 +257,12 @@ impl AudioCapturePipeline {
         conf.enable_noise_suppression = enabled;
     }
 
-    /// Pure DSP frame processing: applies gain, RNNoise denoise, VAD threshold, and Opus encoding.
-    /// Returns `Some((seq, opus_bytes))` if voice was detected and encoded.
-    pub fn process_frame_dsp(
+    #[cfg(test)]
+    fn process_frame_dsp(
         &self,
         raw_pcm: &[f32; OPUS_FRAME_SAMPLES],
     ) -> Result<Option<(u64, Vec<u8>)>, String> {
-        let gain = self.get_gain();
-        let (vad_threshold, enable_ns) = {
-            let conf = self.config.read().unwrap();
-            (conf.voice_activation_threshold, conf.enable_noise_suppression)
-        };
-        let is_muted = self.is_muted();
-
-        // 1. Apply microphone gain
-        let mut gained_pcm = [0.0f32; OPUS_FRAME_SAMPLES];
-        for (i, sample) in raw_pcm.iter().enumerate() {
-            gained_pcm[i] = sample * gain;
-        }
-
-        // 2. Process through RNNoise if enabled (two 480-sample chunks)
-        let (denoised_frame, vad_prob) = if enable_ns {
-            let mut denoiser = self
-                .denoise_state
-                .lock()
-                .map_err(|e| format!("Denoiser lock poisoned: {e}"))?;
-            denoise_frame(&mut denoiser, &gained_pcm)
-        } else {
-            (gained_pcm, 1.0)
-        };
-
-
-        // 3. Compute frame RMS volume level
-        let rms = compute_rms_level(&denoised_frame);
-        self.mic_test_level.store(f32_to_atomic(rms), Ordering::Release);
-
-        if self.is_mic_test.load(Ordering::Acquire) {
-            if let Some(ref sender) = *self.loopback_sender.read().unwrap() {
-                sender(&denoised_frame);
-            }
-        }
-
-        if is_muted {
-            self.mic_level.store(f32_to_atomic(0.0), Ordering::Release);
-            return Ok(None);
-        }
-
-        self.mic_level.store(f32_to_atomic(rms), Ordering::Release);
-
-        // 4. Voice Activity Detection (VAD) + Hangover logic
-        let speech_active = is_speech(vad_prob, rms, vad_threshold, enable_ns);
-
-        let should_transmit = if speech_active {
-            self.hangover_frames
-                .store(VAD_HANGOVER_FRAMES, Ordering::Release);
-            true
-        } else {
-            let rem = self.hangover_frames.load(Ordering::Acquire);
-            if rem > 0 {
-                self.hangover_frames.store(rem - 1, Ordering::Release);
-                true
-            } else {
-                false
-            }
-        };
-
-        if !should_transmit {
-            return Ok(None);
-        }
-
-        // 5. Encode via Opus
-        let mut encoder_guard = self
-            .encoder
-            .lock()
-            .map_err(|e| format!("Encoder lock poisoned: {e}"))?;
-        let encoder = encoder_guard
-            .as_mut()
-            .ok_or_else(|| "AudioEncoder is not initialized".to_string())?;
-        let opus_data = encoder.encode(&denoised_frame)?;
-        let seq = self.packet_seq.fetch_add(1, Ordering::SeqCst) + 1;
-
-        // 6. Send via packet sender if registered
-        if let Some(ref sender) = *self.packet_sender.read().unwrap() {
-            sender(seq, opus_data.clone());
-        }
-
-        Ok(Some((seq, opus_data)))
+        self.clone_dsp_handles().process_frame(raw_pcm, false)
     }
 
     /// Starts microphone capture from the chosen device (or system default).
@@ -351,7 +274,7 @@ impl AudioCapturePipeline {
         let running = Arc::new(AtomicBool::new(true));
         let format = default_config.sample_format();
         let stream_config: cpal::StreamConfig = default_config.into();
-        let stream = match format {
+        let (stream, worker) = match format {
             cpal::SampleFormat::F32 => self.build_stream::<f32>(&device, stream_config, &running),
             cpal::SampleFormat::I16 => self.build_stream::<i16>(&device, stream_config, &running),
             cpal::SampleFormat::U16 => self.build_stream::<u16>(&device, stream_config, &running),
@@ -362,12 +285,13 @@ impl AudioCapturePipeline {
         self.active_device = device.id().ok();
         self.is_running = running;
         self.stream = Some(stream);
+        self.worker = Some(worker);
         Ok(())
     }
 
     fn build_stream<T>(
         &self, device: &cpal::Device, config: cpal::StreamConfig, running: &Arc<AtomicBool>,
-    ) -> Result<cpal::Stream, String>
+    ) -> Result<(cpal::Stream, StreamWorker), String>
     where
         T: cpal::SizedSample,
         f32: cpal::FromSample<T>,
@@ -381,9 +305,20 @@ impl AudioCapturePipeline {
         let mut input_cursor = 0;
         let mut frame_cursor = 0;
         let mut opus_frame = [0.0; OPUS_FRAME_SAMPLES];
+        let (mut producer, mut consumer) = HeapRb::new(4).split();
+        let worker = StreamWorker::spawn("voxp2p-encoder", move |stop| {
+            while !stop.load(Ordering::Acquire) {
+                if let Some(frame) = consumer.try_pop() {
+                    let _ = dsp.process_frame(&frame, true);
+                } else {
+                    std::thread::park();
+                }
+            }
+        })?;
+        let wake = worker.thread();
         let callback_running = running.clone();
         let error_running = running.clone();
-        device.build_input_stream(
+        let stream = device.build_input_stream(
             config,
             move |data: &[T], _| {
                 use cpal::Sample;
@@ -406,19 +341,22 @@ impl AudioCapturePipeline {
                         opus_frame[frame_cursor] = sample;
                         frame_cursor += 1;
                         if frame_cursor == opus_frame.len() {
-                            let _ = dsp.process_frame(&opus_frame);
+                            if producer.try_push(opus_frame).is_ok() {
+                                wake.unpark();
+                            }
                             frame_cursor = 0;
                         }
                     }
                 }
             },
             move |error| {
-                if needs_restart(error.kind()) && error_running.swap(false, Ordering::AcqRel) {
-                    eprintln!("Microphone capture stream error: {error}");
+                if needs_restart(error.kind()) {
+                    error_running.store(false, Ordering::Release);
                 }
             },
             None,
-        ).map_err(|error| format!("Failed to build input stream: {error}"))
+        ).map_err(|error| format!("Failed to build input stream: {error}"))?;
+        Ok((stream, worker))
     }
 
     pub(super) fn recover_stream(&mut self, check_device: bool) -> Result<(), String> {
@@ -434,6 +372,7 @@ impl AudioCapturePipeline {
     pub fn stop(&mut self) {
         self.is_running.store(false, Ordering::Release);
         self.stream = None;
+        self.worker = None;
         self.active_device = None;
         self.mic_level.store(f32_to_atomic(0.0), Ordering::Release);
         self.mic_test_level.store(f32_to_atomic(0.0), Ordering::Release);
@@ -472,7 +411,9 @@ struct DspHandles {
 }
 
 impl DspHandles {
-    fn process_frame(&self, raw_pcm: &[f32; OPUS_FRAME_SAMPLES]) -> Result<(), String> {
+    fn process_frame(
+        &self, raw_pcm: &[f32; OPUS_FRAME_SAMPLES], require_sender: bool,
+    ) -> Result<Option<(u64, Vec<u8>)>, String> {
         let (gain, vad_threshold, enable_ns) = {
             let conf = self.config.read().unwrap();
             (conf.input_gain, conf.voice_activation_threshold, conf.enable_noise_suppression)
@@ -487,7 +428,7 @@ impl DspHandles {
         let (denoised_frame, vad_prob) = if enable_ns {
             let mut denoiser = match self.denoise_state.lock() {
                 Ok(d) => d,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(None),
             };
             denoise_frame(&mut denoiser, &gained_pcm)
         } else {
@@ -506,7 +447,7 @@ impl DspHandles {
 
         if is_muted {
             self.mic_level.store(f32_to_atomic(0.0), Ordering::Release);
-            return Ok(());
+            return Ok(None);
         }
 
         self.mic_level.store(f32_to_atomic(rms), Ordering::Release);
@@ -527,28 +468,31 @@ impl DspHandles {
             }
         };
 
-        if !should_transmit {
-            return Ok(());
+        let sender = self.packet_sender.read().ok().and_then(|sender| sender.clone());
+        if !should_transmit || (require_sender && sender.is_none()) {
+            return Ok(None);
         }
 
         let mut encoder_guard = match self.encoder.lock() {
             Ok(e) => e,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(None),
         };
         let encoder = match encoder_guard.as_mut() {
             Some(enc) => enc,
-            None => return Ok(()),
+            None => return Ok(None),
         };
         let opus_data = encoder.encode(&denoised_frame)?;
         let seq = self.packet_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
-        if let Ok(sender_guard) = self.packet_sender.read() {
-            if let Some(ref sender) = *sender_guard {
+        if let Some(sender) = sender {
+            if require_sender {
                 sender(seq, opus_data);
+                return Ok(None);
             }
+            sender(seq, opus_data.clone());
         }
 
-        Ok(())
+        Ok(Some((seq, opus_data)))
     }
 }
 

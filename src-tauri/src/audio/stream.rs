@@ -1,4 +1,37 @@
 use cpal::traits::{DeviceTrait, HostTrait};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, Thread};
+
+/// Owns the worker for a hardware stream. The callback only wakes its thread.
+pub(super) struct StreamWorker {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl StreamWorker {
+    pub fn spawn(name: &str, run: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let thread = thread::Builder::new().name(name.to_owned())
+            .spawn(move || run(signal)).map_err(|error| error.to_string())?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+
+    pub fn thread(&self) -> Thread {
+        self.thread.as_ref().expect("worker is live").thread().clone()
+    }
+}
+
+impl Drop for StreamWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Direction {

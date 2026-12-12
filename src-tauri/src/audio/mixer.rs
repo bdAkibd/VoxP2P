@@ -1,15 +1,15 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use ringbuf::traits::*;
 use ringbuf::HeapRb;
 use serde::{Deserialize, Serialize};
 
-use super::codec::{AudioDecoder, OPUS_FRAME_SAMPLES};
+use super::codec::{AudioDecoder, OPUS_FRAME_SAMPLES, OPUS_FRAME_SIZE_MS};
 use crate::network::room::AudioPacket;
 
-pub const JITTER_BUFFER_CAPACITY: usize = OPUS_FRAME_SAMPLES * 10; // 9600 samples (200ms)
 pub const LOOPBACK_BUFFER_CAPACITY: usize = OPUS_FRAME_SAMPLES * 10; // 9600 samples (200ms)
 pub const MAX_MIXER_PEERS: usize = 32;
 
@@ -42,29 +42,140 @@ pub struct PeerJitterBuffer {
     pub node_id: String,
     volume: AtomicU32,
     is_muted: AtomicBool,
-    last_seq: AtomicU64,
-    has_received_packet: AtomicBool,
-    decoder: Mutex<AudioDecoder>,
-    producer: Mutex<ringbuf::HeapProd<f32>>,
-    consumer: Mutex<ringbuf::HeapCons<f32>>,
+    playout: Mutex<PeerPlayout>,
 }
 
+const FRAME_TIME: Duration = Duration::from_millis(OPUS_FRAME_SIZE_MS as u64);
+const MIN_DELAY_FRAMES: usize = 2;
+const MAX_DELAY_FRAMES: usize = 6;
+const MAX_PENDING_FRAMES: usize = 12;
+
+struct PeerPlayout {
+    decoder: AudioDecoder,
+    session: Option<u64>,
+    pending: HashMap<u32, Vec<u8>>,
+    last_arrival: Option<(u32, Instant)>,
+    first_arrival: Option<Instant>,
+    jitter_ms: f64,
+    next_seq: Option<u32>,
+    last_played: Option<u32>,
+    frame: [f32; OPUS_FRAME_SAMPLES],
+    cursor: usize,
+}
+
+fn sequence_distance(a: u32, b: u32) -> i32 {
+    a.wrapping_sub(b) as i32
+}
+
+impl PeerPlayout {
+    fn reset_queue(&mut self) {
+        self.pending.clear();
+        self.first_arrival = None;
+        self.last_arrival = None;
+        self.next_seq = None;
+        self.cursor = OPUS_FRAME_SAMPLES;
+    }
+
+    fn delay_frames(&self) -> usize {
+        (MIN_DELAY_FRAMES + (4.0 * self.jitter_ms / FRAME_TIME.as_millis() as f64).ceil() as usize)
+            .min(MAX_DELAY_FRAMES)
+    }
+
+    fn enqueue(&mut self, session: u64, seq: u32, opus: &[u8], now: Instant) -> Result<(), String> {
+        if self.session.is_some_and(|current| session < current) {
+            return Ok(());
+        }
+        if self.session != Some(session) {
+            self.decoder.reset()?;
+            self.reset_queue();
+            self.last_played = None;
+            self.jitter_ms = 0.0;
+            self.session = Some(session);
+        }
+        if self.pending.contains_key(&seq)
+            || self.last_played.is_some_and(|last| sequence_distance(seq, last) <= 0)
+        {
+            return Ok(());
+        }
+
+        if let Some((prev_seq, prev_time)) = self.last_arrival {
+            let distance = sequence_distance(seq, prev_seq);
+            let elapsed = now.saturating_duration_since(prev_time);
+            if distance < -(MAX_PENDING_FRAMES as i32) {
+                return Ok(());
+            }
+            if distance > 0 {
+                if distance as usize > MAX_PENDING_FRAMES
+                    || self.pending.len() >= MAX_PENDING_FRAMES
+                {
+                    self.reset_queue();
+                    self.decoder.reset()?;
+                } else if elapsed < FRAME_TIME * MAX_PENDING_FRAMES as u32 {
+                    let actual_ms = elapsed.as_secs_f64() * 1000.0;
+                    let nominal_ms = f64::from(distance) * FRAME_TIME.as_millis() as f64;
+                    self.jitter_ms += ((actual_ms - nominal_ms).abs() - self.jitter_ms) / 16.0;
+                }
+                self.last_arrival = Some((seq, now));
+            }
+        } else {
+            self.last_arrival = Some((seq, now));
+        }
+        if self.pending.len() < MAX_PENDING_FRAMES {
+            self.pending.insert(seq, opus.to_vec());
+            self.first_arrival.get_or_insert(now);
+        }
+        Ok(())
+    }
+
+    fn decode_next(&mut self, now: Instant) -> bool {
+        if self.pending.is_empty() {
+            self.next_seq = None;
+            self.first_arrival = None;
+            return false;
+        }
+        let seq = if let Some(seq) = self.next_seq {
+            seq
+        } else {
+            let Some(first) = self.first_arrival else { return false };
+            if now.saturating_duration_since(first) < FRAME_TIME * self.delay_frames() as u32 {
+                return false;
+            }
+            // All queued sequences are within a short window, including across u32 wrap.
+            *self.pending.keys().reduce(|a, b| {
+                if sequence_distance(*a, *b) <= 0 { a } else { b }
+            }).expect("playout queue is nonempty")
+        };
+        let packet = self.pending.remove(&seq);
+        self.frame.fill(0.0);
+        let decoded = self.decoder.decode(packet.as_deref(), &mut self.frame, false);
+        if decoded.is_err() && packet.is_some() {
+            let _ = self.decoder.decode(None, &mut self.frame, false);
+        }
+        self.last_played = Some(seq);
+        self.next_seq = Some(seq.wrapping_add(1));
+        self.cursor = 0;
+        true
+    }
+}
 
 impl PeerJitterBuffer {
     pub fn new(node_id: &str, initial_volume: f32) -> Result<Self, String> {
-        let decoder = AudioDecoder::new()?;
-        let rb = HeapRb::<f32>::new(JITTER_BUFFER_CAPACITY);
-        let (producer, consumer) = rb.split();
-
         Ok(Self {
             node_id: node_id.to_string(),
             volume: AtomicU32::new(f32_to_atomic(initial_volume.clamp(0.0, 2.0))),
             is_muted: AtomicBool::new(false),
-            last_seq: AtomicU64::new(0),
-            has_received_packet: AtomicBool::new(false),
-            decoder: Mutex::new(decoder),
-            producer: Mutex::new(producer),
-            consumer: Mutex::new(consumer),
+            playout: Mutex::new(PeerPlayout {
+                decoder: AudioDecoder::new()?,
+                session: None,
+                pending: HashMap::with_capacity(MAX_PENDING_FRAMES),
+                last_arrival: None,
+                first_arrival: None,
+                jitter_ms: 0.0,
+                next_seq: None,
+                last_played: None,
+                frame: [0.0; OPUS_FRAME_SAMPLES],
+                cursor: OPUS_FRAME_SAMPLES,
+            }),
         })
     }
 
@@ -85,88 +196,37 @@ impl PeerJitterBuffer {
         self.is_muted.load(Ordering::Acquire)
     }
 
-    /// Handles an incoming Opus audio packet for this peer.
-    /// Implements Packet Loss Concealment (PLC) for missing sequence numbers.
-    pub fn handle_packet(&self, seq: u64, opus_data: &[u8]) -> Result<(), String> {
-        let mut decoder = self
-            .decoder
-            .lock()
-            .map_err(|e| format!("Decoder lock poisoned: {e}"))?;
-        let mut producer = self
-            .producer
-            .lock()
-            .map_err(|e| format!("Producer lock poisoned: {e}"))?;
-
-        let was_initialized = self.has_received_packet.swap(true, Ordering::SeqCst);
-
-        if was_initialized {
-            let prev_seq = self.last_seq.load(Ordering::Acquire);
-            if seq <= prev_seq {
-                // Out-of-order or duplicate packet; drop to prevent stutter
-                return Ok(());
-            }
-
-            // Check for packet loss
-            let missing = seq.saturating_sub(prev_seq + 1);
-            if missing > 0 {
-                // Limit PLC concealment to at most 5 frames (100ms) to prevent audio drift
-                let plc_frames = missing.min(5);
-                for _ in 0..plc_frames {
-                    let mut plc_pcm = [0.0f32; OPUS_FRAME_SAMPLES];
-                    if decoder.decode(None, &mut plc_pcm, false).is_ok() {
-                        self.push_samples_bounded(&mut producer, &plc_pcm);
-                    }
-                }
-            }
-        }
-
-        // Decode the current frame
-        let mut frame_pcm = [0.0f32; OPUS_FRAME_SAMPLES];
-        decoder.decode(Some(opus_data), &mut frame_pcm, false)?;
-        self.push_samples_bounded(&mut producer, &frame_pcm);
-
-        self.last_seq.store(seq, Ordering::Release);
-        Ok(())
+    pub fn handle_packet(&self, session: u64, seq: u64, opus_data: &[u8]) -> Result<(), String> {
+        self.playout.lock().map_err(|error| error.to_string())?
+            .enqueue(session, seq as u32, opus_data, Instant::now())
     }
 
-    /// Pushes samples into the ring buffer, maintaining bounded latency by skipping old samples if full.
-    fn push_samples_bounded(
-        &self,
-        producer: &mut ringbuf::HeapProd<f32>,
-        samples: &[f32; OPUS_FRAME_SAMPLES],
-    ) {
-        if producer.vacant_len() < OPUS_FRAME_SAMPLES {
-            // Buffer is near full; drop older samples via consumer to prevent latency buildup
-            if let Ok(mut consumer) = self.consumer.lock() {
-                let overflow = OPUS_FRAME_SAMPLES.saturating_sub(producer.vacant_len());
-                let _ = consumer.skip(overflow);
-            }
-        }
-        let _ = producer.push_slice(samples);
-    }
-
-    /// Pulls up to `out.len()` samples into `out` and returns the RMS volume level.
     pub fn pull_samples(&self, out: &mut [f32]) -> f32 {
-        let mut consumer = match self.consumer.lock() {
-            Ok(c) => c,
-            Err(_) => {
-                out.fill(0.0);
-                return 0.0;
-            }
-        };
-
-        let read_count = consumer.pop_slice(out);
-        if read_count < out.len() {
-            out[read_count..].fill(0.0);
-        }
-
-        compute_rms_level(out)
+        self.pull_samples_at(out, Instant::now())
     }
 
-    /// Clears the internal ring buffer (e.g. when deafened).
+    fn pull_samples_at(&self, mut out: &mut [f32], now: Instant) -> f32 {
+        out.fill(0.0);
+        let Ok(mut playout) = self.playout.lock() else { return 0.0 };
+        let total = out.len();
+        let mut energy = 0.0;
+        while !out.is_empty() {
+            if playout.cursor == OPUS_FRAME_SAMPLES && !playout.decode_next(now) {
+                break;
+            }
+            let count = out.len().min(OPUS_FRAME_SAMPLES - playout.cursor);
+            let samples = &playout.frame[playout.cursor..playout.cursor + count];
+            out[..count].copy_from_slice(samples);
+            energy += samples.iter().map(|sample| sample * sample).sum::<f32>();
+            playout.cursor += count;
+            out = &mut out[count..];
+        }
+        if total == 0 { 0.0 } else { (energy / total as f32).sqrt().min(1.0) }
+    }
+
     pub fn clear(&self) {
-        if let Ok(mut consumer) = self.consumer.lock() {
-            consumer.clear();
+        if let Ok(mut playout) = self.playout.lock() {
+            playout.reset_queue();
         }
     }
 }
@@ -314,7 +374,7 @@ impl AudioMixer {
             None => self.add_or_update_peer(&packet.sender_id, 1.0)?,
         };
 
-        peer.handle_packet(packet.seq, &packet.opus_data)
+        peer.handle_packet(packet.session, packet.seq, &packet.opus_data)
     }
 
     /// Mixes all active peers' PCM buffers into `output` with soft-clipping protection.
@@ -414,8 +474,10 @@ mod tests {
         let opus_data = encoder.encode(&test_pcm).unwrap();
 
         // Handle packets
-        peer_a.handle_packet(1, &opus_data).unwrap();
-        peer_b.handle_packet(1, &opus_data).unwrap();
+        let arrived = Instant::now() - Duration::from_millis(130);
+        for peer in [peer_a, peer_b] {
+            peer.playout.lock().unwrap().enqueue(1, 1, &opus_data, arrived).unwrap();
+        }
 
         let mut output = [0.0f32; OPUS_FRAME_SAMPLES];
         let mut peer_levels = HashMap::new();
@@ -441,15 +503,49 @@ mod tests {
         let test_pcm = [0.5f32; OPUS_FRAME_SAMPLES];
         let opus_data = encoder.encode(&test_pcm).unwrap();
 
-        // Send seq 1
-        peer.handle_packet(1, &opus_data).unwrap();
-
-        // Skip seq 2, 3 and send seq 4 (triggering PLC for 2 lost frames)
-        peer.handle_packet(4, &opus_data).unwrap();
+        let now = Instant::now();
+        peer.playout.lock().unwrap().enqueue(1, 1, &opus_data, now).unwrap();
+        peer.playout.lock().unwrap().enqueue(1, 4, &opus_data, now + FRAME_TIME * 3).unwrap();
 
         let mut out = [0.0f32; OPUS_FRAME_SAMPLES * 3];
-        let rms = peer.pull_samples(&mut out);
+        let rms = peer.pull_samples_at(&mut out, now + FRAME_TIME * 4);
         assert!(rms > 0.0);
+        assert_eq!(peer.playout.lock().unwrap().last_played, Some(3));
+    }
+
+    #[test]
+    fn jitter_reorders_wraps_and_resets_for_a_new_session() {
+        let peer = PeerJitterBuffer::new("peer", 1.0).unwrap();
+        let mut encoder = AudioEncoder::new().unwrap();
+        let packets: Vec<_> = (0..3).map(|phase| {
+            let pcm = std::array::from_fn(|i| (i as f32 * 0.13 + phase as f32).sin() * 0.2);
+            encoder.encode(&pcm).unwrap()
+        }).collect();
+        let now = Instant::now();
+        {
+            let mut queue = peer.playout.lock().unwrap();
+            queue.enqueue(1, u32::MAX, &packets[1], now).unwrap();
+            queue.enqueue(1, u32::MAX - 1, &packets[0], now + Duration::from_millis(10)).unwrap();
+            queue.enqueue(1, 0, &packets[2], now + FRAME_TIME).unwrap();
+        }
+        let mut samples = [0.0; OPUS_FRAME_SAMPLES];
+        assert_eq!(peer.pull_samples_at(&mut samples, now + FRAME_TIME), 0.0);
+        let mut decoder = AudioDecoder::new().unwrap();
+        for (index, packet) in packets.iter().enumerate() {
+            peer.pull_samples_at(&mut samples, now + FRAME_TIME * (3 + index as u32));
+            let mut expected = [0.0; OPUS_FRAME_SAMPLES];
+            decoder.decode(Some(packet), &mut expected, false).unwrap();
+            assert_eq!(samples, expected);
+        }
+        let mut queue = peer.playout.lock().unwrap();
+        queue.enqueue(2, 0, &packets[0], now + FRAME_TIME * 6).unwrap();
+        queue.enqueue(1, 1, &packets[1], now + FRAME_TIME * 6).unwrap();
+        assert_eq!(queue.pending.keys().copied().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(queue.last_played, None);
+        assert_eq!(queue.delay_frames(), MIN_DELAY_FRAMES);
+        queue.enqueue(2, 1, &packets[1], now + FRAME_TIME * 15).unwrap();
+        assert!(queue.delay_frames() > MIN_DELAY_FRAMES);
+        assert!(queue.delay_frames() <= MAX_DELAY_FRAMES);
     }
 
     #[test]
@@ -459,7 +555,7 @@ mod tests {
         let mut encoder = AudioEncoder::new().unwrap();
         let test_pcm = [0.5f32; OPUS_FRAME_SAMPLES];
         let opus_data = encoder.encode(&test_pcm).unwrap();
-        peer.handle_packet(1, &opus_data).unwrap();
+        peer.handle_packet(1, 1, &opus_data).unwrap();
 
         mixer.set_deafened(true);
         let mut output = [1.0f32; OPUS_FRAME_SAMPLES];

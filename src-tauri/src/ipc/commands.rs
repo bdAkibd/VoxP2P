@@ -183,7 +183,8 @@ pub async fn set_input_device(
         } else {
             Some(name.as_str())
         };
-        am.set_input_device(dev)
+        am.set_input_device(dev)?;
+        am.db.set_setting("input_device", dev.unwrap_or("default")).map_err(|error| error.to_string())
     })
     .await
     .map_err(|e| format!("Failed to set input device: {e}"))?
@@ -201,7 +202,8 @@ pub async fn set_output_device(
         } else {
             Some(name.as_str())
         };
-        am.set_output_device(dev)
+        am.set_output_device(dev)?;
+        am.db.set_setting("output_device", dev.unwrap_or("default")).map_err(|error| error.to_string())
     })
     .await
     .map_err(|e| format!("Failed to set output device: {e}"))?
