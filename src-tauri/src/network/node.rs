@@ -23,6 +23,16 @@ use crate::network::mdns::MdnsAddressLookup;
 use crate::storage::db::Database;
 use crate::storage::models::{Contact, LocalProfile};
 
+pub(crate) fn parse_node_id(input: &str) -> Result<PublicKey, String> {
+    let input = input.trim();
+    let parsed = if input.len() == PublicKey::LENGTH * 2 {
+        PublicKey::from_str(&input.to_ascii_lowercase())
+    } else {
+        PublicKey::from_str(input)
+    };
+    parsed.map_err(|error| format!("Invalid node ID: {error}"))
+}
+
 /// Records the latest known transport addresses for `peer_id` into `MemoryLookup`.
 pub async fn record_connected_peer(
     endpoint: &Endpoint,
@@ -176,7 +186,6 @@ pub struct InnerNodeState {
     pub handler_endpoint: Arc<RwLock<Option<Endpoint>>>,
     pub secret_key: SecretKey,
     pub profile: LocalProfile,
-    pub bypass_vpn: bool,
 }
 
 
@@ -228,7 +237,6 @@ impl NodeManager {
             handler_endpoint,
             secret_key,
             profile,
-            bypass_vpn: true,
         };
 
         Ok(Self {
@@ -288,11 +296,7 @@ impl NodeManager {
 
         let secret_key = SecretKey::generate();
         let node_id = secret_key.public().to_string();
-        let short_id = if node_id.len() >= 4 {
-            &node_id[..4]
-        } else {
-            &node_id
-        };
+        let short_id = node_id.get(..4).unwrap_or(&node_id);
         let nickname = format!("User_{}", short_id);
         let key_bytes = secret_key.to_bytes().to_vec();
 
@@ -428,8 +432,6 @@ impl NodeManager {
             }
         };
 
-        // Note: iroh 1.4.1 manages its own IpTransport UDP socket internally and does not expose
-        // a stable public API to inject a pre-bound socket2::Socket (see ARCHITECTURE.md).
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
             .address_lookup(memory_lookup);
@@ -611,8 +613,7 @@ impl NodeManager {
 
     pub async fn add_contact(&self, node_id: String) -> Result<Contact, String> {
         // Validate that node_id is a valid Ed25519 public key
-        let peer_pk = PublicKey::from_str(node_id.trim())
-            .map_err(|e| format!("Invalid node ID format: {e}"))?;
+        let peer_pk = parse_node_id(&node_id)?;
         if peer_pk == self.get_secret_key().await.public() {
             return Err("Cannot add your own node as a contact".to_string());
         }
@@ -625,11 +626,6 @@ impl NodeManager {
         self.record_peer_connection(peer_pk).await;
 
         Ok(contact)
-    }
-
-    pub async fn set_bypass_vpn(&self, bypass: bool) {
-        let mut state = self.state.write().await;
-        state.bypass_vpn = bypass;
     }
 }
 
@@ -720,5 +716,31 @@ async fn watch_endpoint_status(
                 let _ = app.emit(EVENT_NODE_STATUS_CHANGED, &snapshot);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn adding_a_contact_validates_and_normalizes_the_node_id() {
+        let db = Database::new_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = NodeManager::new(db.clone(), dir.path().to_path_buf()).unwrap();
+        let peer = SecretKey::generate().public();
+        let base32 = data_encoding::BASE32_NOPAD.encode(peer.as_bytes());
+        let canonical = peer.to_string();
+        assert_eq!(parse_node_id(&canonical.to_uppercase()), Ok(peer));
+        assert!(manager.add_contact("🌐 invalid ID".to_string()).await.is_err());
+
+        let own_key = manager.get_secret_key().await.public();
+        let own_base32 = data_encoding::BASE32_NOPAD.encode(own_key.as_bytes());
+        assert!(manager.add_contact(own_base32).await.is_err());
+
+        let contact = manager.add_contact(format!("  {base32}\n")).await.unwrap();
+        assert_eq!(contact.node_id, canonical);
+        assert!(db.get_contact(&canonical).unwrap().is_some());
+        assert!(db.get_contact(&base32).unwrap().is_none());
     }
 }

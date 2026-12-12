@@ -48,7 +48,6 @@ queries! {
     next_dm_operation(peer: &str => peer.to_owned() => &peer, author: &str => author.to_owned() => &author) -> Option<(String, String)>;
     finish_dm_operation(id: &str => id.to_owned() => &id) -> ();
     get_message(id: &str => id.to_owned() => &id) -> Option<Message>;
-    edit_message(id: &str => id.to_owned() => &id, text: &str => text.to_owned() => &text) -> ();
     edit_authored_message(id: &str => id.to_owned() => &id, chat: &str => chat.to_owned() => &chat, author: &str => author.to_owned() => &author, text: &str => text.to_owned() => &text) -> bool;
     delete_authored_message(id: &str => id.to_owned() => &id, chat: &str => chat.to_owned() => &chat, author: &str => author.to_owned() => &author) -> bool;
     delete_message(id: &str => id.to_owned() => &id) -> ();

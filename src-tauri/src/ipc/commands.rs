@@ -10,10 +10,11 @@ use crate::network::file_transfer::{
     AttachFileResponse, DeviceSyncTicket, DownloadAttachmentResult, FileTransferManager,
     ImportSyncResult, MAX_INLINE_ATTACHMENT_BYTES,
 };
-use crate::network::node::{NodeManager, NodeStatus, UserProfile};
+use crate::network::node::{parse_node_id, NodeManager, NodeStatus, UserProfile};
 use crate::network::room::{RoomGossipMessage, RoomManager, RoomState};
 use crate::storage::db::Database;
 use crate::storage::models::{Contact, DmOperation, Message};
+use crate::storage::settings::{parse_device_name, AppSetting};
 
 #[tauri::command]
 pub async fn get_my_profile(node_manager: State<'_, NodeManager>) -> Result<UserProfile, String> {
@@ -110,6 +111,7 @@ pub async fn dismiss_dm_contact_request(
     db: State<'_, Database>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    let node_id = parse_node_id(&node_id)?.to_string();
     db.background().dismiss_dm_contact_request(&node_id).await.map_err(|error| error.to_string())?;
     use tauri::Emitter;
     let _ = app.emit("dm-contact-requests://updated", ());
@@ -176,18 +178,7 @@ pub async fn set_input_device(
     name: String,
     audio_manager: State<'_, Arc<AudioManager>>,
 ) -> Result<(), String> {
-    let am = audio_manager.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let dev = if name.is_empty() || name == "default" {
-            None
-        } else {
-            Some(name.as_str())
-        };
-        am.set_input_device(dev)?;
-        am.db.set_setting("input_device", dev.unwrap_or("default")).map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|e| format!("Failed to set input device: {e}"))?
+    save_audio_device(audio_manager.inner().clone(), parse_device_name(&name)?, true).await
 }
 
 #[tauri::command]
@@ -195,18 +186,28 @@ pub async fn set_output_device(
     name: String,
     audio_manager: State<'_, Arc<AudioManager>>,
 ) -> Result<(), String> {
-    let am = audio_manager.inner().clone();
+    save_audio_device(audio_manager.inner().clone(), parse_device_name(&name)?, false).await
+}
+
+async fn save_audio_device(
+    audio_manager: Arc<AudioManager>,
+    name: Option<&str>,
+    input: bool,
+) -> Result<(), String> {
+    let name = name.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let dev = if name.is_empty() || name == "default" {
-            None
+        let name = name.as_deref();
+        let key = if input {
+            audio_manager.set_input_device(name)?;
+            "input_device"
         } else {
-            Some(name.as_str())
+            audio_manager.set_output_device(name)?;
+            "output_device"
         };
-        am.set_output_device(dev)?;
-        am.db.set_setting("output_device", dev.unwrap_or("default")).map_err(|error| error.to_string())
+        audio_manager.db.set_setting(key, name.unwrap_or("default")).map_err(|error| error.to_string())
     })
     .await
-    .map_err(|e| format!("Failed to set output device: {e}"))?
+    .map_err(|e| format!("Failed to set audio device: {e}"))?
 }
 
 #[tauri::command]
@@ -360,8 +361,7 @@ pub async fn start_direct_call(
     room_manager: State<'_, RoomManager>,
     ft_manager: State<'_, Arc<FileTransferManager>>,
 ) -> Result<RoomState, String> {
-    let recipient = iroh::PublicKey::from_str(&recipient_node_id)
-        .map_err(|_| "Invalid recipient node ID".to_string())?;
+    let recipient = parse_node_id(&recipient_node_id)?;
     let recipient_node_id = recipient.to_string();
     let session = room_manager.create_direct_call(recipient).await?;
     let state = session.state.read().await.clone();
@@ -552,6 +552,7 @@ pub async fn send_direct_message(
     attachment_name: Option<String>,
     ft_manager: State<'_, Arc<FileTransferManager>>,
 ) -> Result<Message, String> {
+    let recipient_node_id = parse_node_id(&recipient_node_id)?.to_string();
     ft_manager
         .send_direct_message(
             &recipient_node_id,
@@ -578,14 +579,12 @@ pub async fn send_message(
         }
     }
 
-    if iroh::PublicKey::from_str(&chat_id).is_err() {
-        return Err(format!(
-            "Not connected to room '{chat_id}'. Join a room before sending messages."
-        ));
-    }
+    let recipient = parse_node_id(&chat_id).map_err(|_| {
+        format!("Not connected to room '{chat_id}'. Join a room before sending messages.")
+    })?.to_string();
 
     ft_manager
-        .send_direct_message(&chat_id, &content, attachment_hash, attachment_name)
+        .send_direct_message(&recipient, &content, attachment_hash, attachment_name)
         .await
 }
 
@@ -618,20 +617,24 @@ pub async fn edit_message(
         .get_message(&message_id).await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Message not found".to_string())?;
-    if msg.sender_id != room_manager.get_local_node_id().await {
+    let local_id = room_manager.get_local_node_id().await;
+    if msg.sender_id != local_id {
         return Err("Only the author can edit this message".to_string());
     }
     let active_room = room_manager.get_current_room().await.filter(|room| room.room_id == msg.chat_id);
-    if active_room.is_some() {
-        crate::network::room::validate_room_message(&new_content, None)?;
-    }
-
     if active_room.is_none() && iroh::PublicKey::from_str(&msg.chat_id).is_ok() {
         ft_manager.queue_message_operation(&msg.chat_id, DmOperation::Edit {
             message_id: message_id.clone(), new_content: new_content.clone(),
         }).await?;
     } else {
-        db.background().edit_message(&message_id, &new_content).await.map_err(|e| e.to_string())?;
+        crate::network::room::validate_room_message(&new_content, None)?;
+        let edited = db.background()
+            .edit_authored_message(&message_id, &msg.chat_id, &local_id, &new_content)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !edited {
+            return Err("Message is no longer available to edit".to_string());
+        }
     }
 
     use tauri::Emitter;
@@ -700,6 +703,7 @@ pub async fn delete_contact(
     db: State<'_, Database>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let node_id = parse_node_id(&node_id)?.to_string();
     db.background().delete_contact(&node_id).await.map_err(|e| e.to_string())?;
     use tauri::Emitter;
     let _ = app_handle.emit("contacts://updated", ());
@@ -716,17 +720,10 @@ pub fn set_rnnoise(
 }
 
 #[tauri::command]
-pub async fn set_bypass_vpn(
-    bypass: bool,
-    node_manager: State<'_, NodeManager>,
-) -> Result<(), String> {
-    node_manager.set_bypass_vpn(bypass).await;
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn get_app_settings(db: State<'_, Database>) -> Result<HashMap<String, String>, String> {
-    db.background().get_all_settings().await.map_err(|e| e.to_string())
+    let mut settings = db.background().get_all_settings().await.map_err(|e| e.to_string())?;
+    settings.retain(|key, value| AppSetting::parse(key, value).is_ok());
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -734,44 +731,23 @@ pub async fn set_app_setting(
     key: String,
     value: String,
     db: State<'_, Database>,
-    node_manager: State<'_, NodeManager>,
     audio_manager: State<'_, Arc<AudioManager>>,
 ) -> Result<(), String> {
-    if key == "dm_contacts_only" && !matches!(value.as_str(), "true" | "false") {
-        return Err("Invalid contacts-only setting".to_string());
+    let setting = AppSetting::parse(&key, &value)?;
+    match setting {
+        AppSetting::InputDevice(name) => {
+            return save_audio_device(audio_manager.inner().clone(), name, true).await;
+        }
+        AppSetting::OutputDevice(name) => {
+            return save_audio_device(audio_manager.inner().clone(), name, false).await;
+        }
+        _ => {}
     }
     db.background().set_setting(&key, &value).await.map_err(|e| e.to_string())?;
 
-    match key.as_str() {
-        "bypass_vpn" => {
-            let bypass = value == "true";
-            node_manager.set_bypass_vpn(bypass).await;
-        }
-        "rnnoise_enabled" => {
-            let enabled = value == "true";
-            audio_manager.set_rnnoise(enabled);
-        }
-        "vad_threshold" => {
-            if let Ok(thresh) = value.parse::<f32>() {
-                audio_manager.set_vad_threshold(thresh);
-            }
-        }
-        "input_device" => {
-            let dev = if value.is_empty() || value == "default" {
-                None
-            } else {
-                Some(value.as_str())
-            };
-            let _ = audio_manager.set_input_device(dev);
-        }
-        "output_device" => {
-            let dev = if value.is_empty() || value == "default" {
-                None
-            } else {
-                Some(value.as_str())
-            };
-            let _ = audio_manager.set_output_device(dev);
-        }
+    match setting {
+        AppSetting::RnNoise(enabled) => audio_manager.set_rnnoise(enabled),
+        AppSetting::VadThreshold(threshold) => audio_manager.set_vad_threshold(threshold),
         _ => {}
     }
 

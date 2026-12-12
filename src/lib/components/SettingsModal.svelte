@@ -196,7 +196,6 @@
   let smoothedPercent = $state<number>(0);
 
   // Network State
-  let vpnBypassEnabled = $state<boolean>(true);
 
   // QR Code Host State
   let qrHostPayload = $state<DeviceSyncTicketPayload | null>(null);
@@ -259,9 +258,6 @@
     try {
       const settings = await api.getAppSettings();
       dmContactsOnly = settings["dm_contacts_only"] === "true";
-      if (settings["bypass_vpn"] !== undefined) {
-        vpnBypassEnabled = settings["bypass_vpn"] === "true";
-      }
       if (settings["rnnoise_enabled"] !== undefined) {
         rnnoiseEnabled = settings["rnnoise_enabled"] === "true";
       }
@@ -660,11 +656,6 @@
     await api.setAppSetting("rnnoise_enabled", rnnoiseEnabled ? "true" : "false");
   }
 
-  async function handleToggleVpnBypass() {
-    vpnBypassEnabled = !vpnBypassEnabled;
-    await api.setBypassVpn(vpnBypassEnabled);
-    await api.setAppSetting("bypass_vpn", vpnBypassEnabled ? "true" : "false");
-  }
 
   async function handleGenerateSyncTicket() {
     syncLoading = true;
@@ -1126,27 +1117,6 @@
           {/each}
           {#if dmSettingsError}<p role="alert">{dmSettingsError}</p>{/if}
         </div>
-        <div class="settings-group">
-          <h4>{t("settings.networkTitle")}</h4>
-
-          <div class="toggle-setting-row">
-            <div>
-              <div class="toggle-title">{t("settings.vpnBypassTitle")}</div>
-              <div class="toggle-desc">
-                {t("settings.vpnBypassDesc")}
-              </div>
-            </div>
-            <button
-              class="switch-btn"
-              class:checked={vpnBypassEnabled}
-              onclick={handleToggleVpnBypass}
-              aria-label={t("settings.vpnBypassTitle")}
-            >
-              <span class="switch-handle"></span>
-            </button>
-          </div>
-        </div>
-
         <div class="settings-group">
           <h4>{t("settings.p2pStatusTitle")}</h4>
           <p class="section-desc">{t("settings.p2pStatusDesc")}</p>

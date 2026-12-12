@@ -36,7 +36,6 @@ const APP_COMMANDS: &[&str] = &[
     "send_message",
     "get_messages",
     "set_rnnoise",
-    "set_bypass_vpn",
     "save_theme",
     "get_saved_themes",
     "sync_devices",

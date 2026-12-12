@@ -122,7 +122,6 @@ use ipc::commands::{
     send_direct_message,
     send_message,
     send_room_message,
-    set_bypass_vpn,
     set_deafen,
     set_input_device,
     set_master_volume,
@@ -153,6 +152,7 @@ use network::file_transfer::FileTransferManager;
 use network::node::NodeManager;
 use network::room::RoomManager;
 use storage::db::Database;
+use storage::settings::AppSetting;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -246,27 +246,22 @@ pub fn run() {
             audio_manager.set_local_node_id(&initial_node_id);
 
             // Load saved settings before starting network/audio pipelines
-            let mut bypass_vpn_setting: Option<bool> = None;
             if let Ok(settings) = db.get_all_settings() {
-                if let Some(val) = settings.get("bypass_vpn") {
-                    bypass_vpn_setting = Some(val == "true");
-                }
-                if let Some(val) = settings.get("rnnoise_enabled") {
-                    audio_manager.set_rnnoise(val == "true");
-                }
-                if let Some(val) = settings.get("vad_threshold") {
-                    if let Ok(thresh) = val.parse::<f32>() {
-                        audio_manager.set_vad_threshold(thresh);
-                    }
-                }
-                if let Some(val) = settings.get("input_device") {
-                    if !val.is_empty() && val != "default" {
-                        let _ = audio_manager.set_input_device(Some(val.as_str()));
-                    }
-                }
-                if let Some(val) = settings.get("output_device") {
-                    if !val.is_empty() && val != "default" {
-                        let _ = audio_manager.set_output_device(Some(val.as_str()));
+                for (key, value) in settings {
+                    match AppSetting::parse(&key, &value) {
+                        Ok(AppSetting::RnNoise(enabled)) => audio_manager.set_rnnoise(enabled),
+                        Ok(AppSetting::VadThreshold(threshold)) => audio_manager.set_vad_threshold(threshold),
+                        Ok(AppSetting::InputDevice(Some(name))) => {
+                            if let Err(error) = audio_manager.set_input_device(Some(name)) {
+                                eprintln!("[VoxP2P] Failed to apply saved input device: {error}");
+                            }
+                        }
+                        Ok(AppSetting::OutputDevice(Some(name))) => {
+                            if let Err(error) = audio_manager.set_output_device(Some(name)) {
+                                eprintln!("[VoxP2P] Failed to apply saved output device: {error}");
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -288,9 +283,6 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 nm_clone.set_app_handle(app_handle_for_node).await;
                 ft_clone.set_memory_lookup(nm_clone.get_memory_lookup().await).await;
-                if let Some(bypass) = bypass_vpn_setting {
-                    nm_clone.set_bypass_vpn(bypass).await;
-                }
                 rm_clone.set_audio_manager(am_clone).await;
                 {
                     let ft_avatar = ft_clone.clone();
@@ -386,7 +378,6 @@ pub fn run() {
             send_message,
             get_messages,
             set_rnnoise,
-            set_bypass_vpn,
             save_theme,
             get_saved_themes,
             sync_devices,

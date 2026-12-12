@@ -183,12 +183,6 @@ export interface TranslationSchema {
     vadThreshold: string;
     vadDesc: string;
     // Network
-    networkTitle: string;
-    networkDesc: string;
-    vpnBypassTitle: string;
-    vpnBypassDesc: string;
-    vpnBypassActive: string;
-    vpnBypassOff: string;
     p2pStatusTitle: string;
     p2pStatusDesc: string;
     natType: string;

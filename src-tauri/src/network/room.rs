@@ -2516,11 +2516,7 @@ impl RoomManager {
                     .as_ref()
                     .map(|c| c.nickname.clone())
                     .unwrap_or_else(|| {
-                        let s = if effective_host_id.len() >= 4 {
-                            &effective_host_id[..4]
-                        } else {
-                            &effective_host_id
-                        };
+                        let s = effective_host_id.get(..4).unwrap_or(&effective_host_id);
                         format!("Host_{}", s)
                     });
                 let host_avatar = host_contact.and_then(|c| c.avatar_path);

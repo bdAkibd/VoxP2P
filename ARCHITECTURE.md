@@ -9,7 +9,7 @@
 
 ## Backend (Rust Core)
 - **Networking (100% Serverless)**: `iroh` (Ed25519 `NodeId` identity, Mainline DHT & Pkarr discovery, QUIC NAT hole‑punching, public relay fallback), `iroh-gossip` (room state & text broadcast), `iroh-blobs` (chunked BLAKE3 file/media/avatar transfers).
-- **VPN Bypass**: `vpn_bypass.rs` provides `socket2` / `netdev` physical interface detection and socket-option helpers (`IP_UNICAST_IF` on Windows, `SO_BINDTODEVICE` on Linux, `IP_BOUND_IF` on macOS). However, `iroh 1.4.1` manages its own internal `IpTransport` (`netwatch::UdpSocket`) and does not expose a stable public API to inject a pre-bound `std::net::UdpSocket` / `socket2::Socket` (`Endpoint::builder(...).add_custom_transport(...)` is gated behind `unstable-custom-transports` and only handles `CustomAddr`). Accordingly, `bypass_vpn` is not wired into `iroh`'s runtime UDP socket and is not simulated with stub calls. LAN discovery uses `mdns-sd` (`MdnsAddressLookup`).
+- **Network Routing**: iroh manages its UDP sockets and uses system network routing. LAN discovery uses `mdns-sd` (`MdnsAddressLookup`).
 - **Audio Pipeline**: `cpal` (cross‑platform audio I/O), `nnnoiseless` (RNNoise noise suppression), `audiopus` (Opus 24‑64 kbps encoding/decoding), custom lock‑free ring buffer (`ringbuf`) for jitter buffer and PCM audio mixing. Audio never passes through Tauri IPC — only lightweight volume‑level arrays (every 50 ms) and control commands cross IPC.
 - **Call Topology & Host Migration**: Full‑mesh P2P audio via QUIC Unreliable Datagrams. If two peers have strict Symmetric NAT, the current Room Host acts as a lightweight UDP packet relay between them. Deterministic Host Migration: peers are ordered by `(join_timestamp, node_id)`. If the Host heartbeat times out (2000 ms), all peers deterministically promote the next peer in order. Manual host transfer via signed `TransferHost { target_node_id }` gossip message.
 - **Storage**: `rusqlite` (with `bundled` feature so SQLite compiles on Windows/Android without system libs) for contacts, offline message queue, and chat history. Local `themes.json` for custom UI palettes.
@@ -40,7 +40,6 @@ To avoid connection failures, race conditions, and message loss across desktop a
    - `NodeManager::start` should monitor `endpoint.online()` asynchronously (without blocking app startup) and emit node/relay connectivity status to the UI.
    - Populate `MemoryLookup` whenever peer `EndpointAddr`s are learned (tickets, sync, live connections) and add LAN mDNS discovery (`mdns-sd` or `iroh` address lookup) so peers on the same network connect without relying on external `dns.iroh.link` / public relays.
    - On Android, initialize `iroh::dns::install_android_jni_context` before binding the `Endpoint`.
-   - Either wire `vpn_bypass` into custom transport/socket configuration or clearly reflect its actual scope in settings; avoid dead stub calls. (In `iroh 1.4.1`, `IpTransport` is internal and `CustomTransport` requires `unstable-custom-transports` and only supports `CustomAddr`, so `vpn_bypass` is not wired into `iroh`'s UDP socket in runtime.)
 
 5. **Room / Lobby & UI Consistency (`src-tauri/src/network/room.rs`, `src/routes/+page.svelte`)**:
    - Never route `"lobby"` (or non-`PublicKey` chat IDs) into the DM outbox when no room session is active.
@@ -96,5 +95,4 @@ Configured in `src-tauri/gen/android/app/src/main/AndroidManifest.xml` and `src-
 - **`FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_MICROPHONE` / `WAKE_LOCK`**: Keeps background voice calls alive with a persistent notification in the Android shade and prevents CPU sleep during calls.
 - **`INTERNET` & `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` & `CHANGE_WIFI_MULTICAST_STATE`**: Serverless P2P QUIC hole-punching, gossip broadcast, blob synchronization, and local Wi-Fi mDNS peer discovery.
 - **`CAMERA`**: End-to-end QR code account and database cloning via `@tauri-apps/plugin-barcode-scanner` (with fallback to camera stream).
-- **Conditional Compilation**: In `src-tauri/src/network/vpn_bypass.rs`, `#[cfg(target_os = "android")]` cleanly bypasses raw desktop socket binding and setsockopt to prevent permission crashes in the Android sandbox.
 - **CI/CD Automation**: `.github/workflows/android.yml` compiles APK packages on `ubuntu-latest` with JDK 17, NDK 26.1, Rust targets (`aarch64`, `armv7`, `x86_64`), uploads artifacts and publishes GitHub Releases on `v*` tags.

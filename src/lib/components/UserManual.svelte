@@ -287,7 +287,7 @@
           class="manual-action-btn"
           onclick={() => onNavigateTab?.("network")}
         >
-          🌐 View Network & VPN Bypass
+          🌐 View Network Settings
         </button>
       {/if}
     </div>

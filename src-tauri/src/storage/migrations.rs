@@ -4,6 +4,7 @@ const MIGRATIONS: &[(i64, fn(&Connection) -> Result<()>)] = &[
     (1, initial_schema),
     (2, dm_outbox),
     (3, message_indexes),
+    (4, remove_vpn_setting),
 ];
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -84,4 +85,9 @@ fn message_indexes(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_messages_undelivered ON messages(delivered, chat_id);
          CREATE INDEX IF NOT EXISTS idx_messages_outbox ON messages(sender_id, delivered, chat_id, timestamp);",
     )
+}
+
+fn remove_vpn_setting(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM app_settings WHERE key = 'bypass_vpn'", [])?;
+    Ok(())
 }

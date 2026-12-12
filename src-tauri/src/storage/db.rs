@@ -229,11 +229,7 @@ impl Database {
             if let Some(ref ex) = existing {
                 ex.nickname.clone()
             } else {
-                let short_id = if peer_node_id.len() >= 4 {
-                    &peer_node_id[..4]
-                } else {
-                    peer_node_id
-                };
+                let short_id: String = peer_node_id.chars().take(4).collect();
                 format!("Peer_{}", short_id)
             }
         } else {
@@ -644,15 +640,6 @@ impl Database {
         Ok(msg)
     }
 
-    pub fn edit_message(&self, message_id: &str, new_content: &str) -> Result<()> {
-        let conn = self.connection()?;
-        conn.execute(
-            "UPDATE messages SET content = ?1, is_edited = 1 WHERE id = ?2",
-            params![new_content, message_id],
-        )?;
-        Ok(())
-    }
-
     pub(crate) fn edit_authored_message(&self, id: &str, chat: &str, author: &str, content: &str) -> Result<bool> {
         Ok(self.connection()?.execute(
             "UPDATE messages SET content = ?4, is_edited = 1 WHERE id = ?1 AND chat_id = ?2 AND sender_id = ?3",
@@ -1055,8 +1042,10 @@ mod tests {
         assert_eq!(remaining_undelivered.len(), 1);
         assert_eq!(remaining_undelivered[0].id, "msg_2");
 
-        // Test edit_message and get_message
-        db.edit_message("msg_1", "Hello Edited!").unwrap();
+        assert!(!db.edit_authored_message("msg_1", "peer_target", "another_node", "Wrong author").unwrap());
+        assert!(!db.edit_authored_message("msg_1", "another_chat", "my_node", "Wrong chat").unwrap());
+        assert_eq!(db.get_message("msg_1").unwrap().unwrap().content, "Hello!");
+        assert!(db.edit_authored_message("msg_1", "peer_target", "my_node", "Hello Edited!").unwrap());
         let fetched = db.get_message("msg_1").unwrap().expect("msg_1 not found");
         assert_eq!(fetched.content, "Hello Edited!");
         assert_eq!(fetched.is_edited, 1);
@@ -1098,19 +1087,19 @@ mod tests {
     #[test]
     fn test_app_settings_crud() {
         let db = Database::new_in_memory().expect("db init failed");
-        assert_eq!(db.get_setting("bypass_vpn").unwrap(), None);
+        assert_eq!(db.get_setting("dm_contacts_only").unwrap(), None);
 
-        db.set_setting("bypass_vpn", "true").unwrap();
-        assert_eq!(db.get_setting("bypass_vpn").unwrap(), Some("true".to_string()));
+        db.set_setting("dm_contacts_only", "true").unwrap();
+        assert_eq!(db.get_setting("dm_contacts_only").unwrap(), Some("true".to_string()));
 
-        db.set_setting("bypass_vpn", "false").unwrap();
-        assert_eq!(db.get_setting("bypass_vpn").unwrap(), Some("false".to_string()));
+        db.set_setting("dm_contacts_only", "false").unwrap();
+        assert_eq!(db.get_setting("dm_contacts_only").unwrap(), Some("false".to_string()));
 
         db.set_setting("rnnoise_enabled", "true").unwrap();
         db.set_setting("vad_threshold", "0.45").unwrap();
 
         let all = db.get_all_settings().unwrap();
-        assert_eq!(all.get("bypass_vpn"), Some(&"false".to_string()));
+        assert_eq!(all.get("dm_contacts_only"), Some(&"false".to_string()));
         assert_eq!(all.get("rnnoise_enabled"), Some(&"true".to_string()));
         assert_eq!(all.get("vad_threshold"), Some(&"0.45".to_string()));
     }
@@ -1140,7 +1129,7 @@ mod tests {
         {
             let conn = db.connection().unwrap();
             assert_eq!(conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)).unwrap(), "wal");
-            assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 3);
+            assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 4);
             for (query, expected_index) in [
                 ("SELECT * FROM messages WHERE chat_id = 'chat' AND (timestamp, id) < (42, 'x')
                   ORDER BY timestamp DESC, id DESC LIMIT 50", "idx_messages_chat_ts_id"),
@@ -1154,9 +1143,14 @@ mod tests {
                 assert!(plan.iter().any(|entry| entry.contains(expected_index)), "{query}: {plan:?}");
             }
         }
+        db.set_setting("bypass_vpn", "true").unwrap();
+        db.set_setting("rnnoise_enabled", "false").unwrap();
+        db.connection().unwrap().pragma_update(None, "user_version", 3).unwrap();
         drop(db);
         let reopened = Database::open_encrypted(&path, &key).unwrap();
         assert_eq!(reopened.get_messages_for_chat("chat", 10).unwrap().len(), 1);
+        assert_eq!(reopened.get_setting("bypass_vpn").unwrap(), None);
+        assert_eq!(reopened.get_setting("rnnoise_enabled").unwrap().as_deref(), Some("false"));
     }
 
     #[test]
@@ -1245,7 +1239,7 @@ mod tests {
         };
         assert!(db.insert_message_if_absent(&original).unwrap());
 
-        db.edit_message("dup_msg_1", "Edited locally").unwrap();
+        assert!(db.edit_authored_message("dup_msg_1", "peer_a", "peer_a", "Edited locally").unwrap());
 
         // Redelivery of the same message must be ignored and must not reset is_edited/content
         let redelivered = Message {

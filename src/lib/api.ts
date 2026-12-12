@@ -113,10 +113,6 @@ export const api = {
     return await invoke("set_vad_threshold", { threshold });
   },
 
-  async setBypassVpn(bypass: boolean): Promise<void> {
-    return await invoke("set_bypass_vpn", { bypass });
-  },
-
   async getAppSettings(): Promise<Record<string, string>> {
     return await invoke<Record<string, string>>("get_app_settings");
   },

@@ -43,7 +43,6 @@
     "allow-send-message",
     "allow-get-messages",
     "allow-set-rnnoise",
-    "allow-set-bypass-vpn",
     "allow-save-theme",
     "allow-get-saved-themes",
     "allow-sync-devices",
