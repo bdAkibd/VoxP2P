@@ -118,7 +118,7 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
         devices_list
     }))
     .unwrap_or_else(|_| {
-        eprintln!("[VoxP2P] Panic caught while enumerating input devices");
+        tracing::warn!("Panic caught while enumerating input devices");
         Vec::new()
     });
 
@@ -161,7 +161,7 @@ impl AudioCapturePipeline {
         let encoder = match AudioEncoder::new() {
             Ok(enc) => Some(enc),
             Err(e) => {
-                eprintln!("[VoxP2P] Failed to initialize AudioEncoder: {e}");
+                tracing::error!("Failed to initialize AudioEncoder: {e}");
                 None
             }
         };

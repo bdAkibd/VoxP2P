@@ -428,7 +428,7 @@ async fn maybe_broadcast_room_attachment(
                     timestamp: now,
                 };
                 if let Err(e) = room.broadcast_gossip(gossip_msg).await {
-                    eprintln!("[VoxP2P] [Room] Failed to broadcast attachment: {e}");
+                    tracing::warn!("Failed to broadcast attachment: {e}");
                 }
             }
         }

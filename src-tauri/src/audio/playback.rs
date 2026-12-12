@@ -57,7 +57,7 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
         devices_list
     }))
     .unwrap_or_else(|_| {
-        eprintln!("[VoxP2P] Panic caught while enumerating output devices");
+        tracing::warn!("Panic caught while enumerating output devices");
         Vec::new()
     });
 

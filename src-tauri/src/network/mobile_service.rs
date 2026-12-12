@@ -22,7 +22,7 @@ where
     let ctx = match std::panic::catch_unwind(ndk_context::android_context) {
         Ok(ctx) => ctx,
         Err(_) => {
-            eprintln!("[VoxP2P] ndk_context is not initialized, cannot run {op_name}");
+            tracing::warn!("ndk_context is not initialized, cannot run {op_name}");
             return None;
         }
     };
@@ -30,7 +30,7 @@ where
     let context_ptr = ctx.context();
 
     if vm_ptr.is_null() || context_ptr.is_null() {
-        eprintln!("[VoxP2P] ndk_context VM or Context is null, cannot run {op_name}");
+        tracing::warn!("ndk_context VM or Context is null, cannot run {op_name}");
         return None;
     }
 
@@ -38,7 +38,7 @@ where
         let vm = match jni::JavaVM::from_raw(vm_ptr.cast()) {
             Ok(vm) => vm,
             Err(e) => {
-                eprintln!("[VoxP2P] Failed to get JavaVM from raw pointer for {op_name}: {e:?}");
+                tracing::warn!("Failed to get JavaVM from raw pointer for {op_name}: {e:?}");
                 return None;
             }
         };
@@ -46,7 +46,7 @@ where
         let mut env = match vm.attach_current_thread() {
             Ok(env) => env,
             Err(e) => {
-                eprintln!("[VoxP2P] Failed to attach JNI thread for {op_name}: {e:?}");
+                tracing::warn!("Failed to attach JNI thread for {op_name}: {e:?}");
                 return None;
             }
         };
@@ -97,13 +97,13 @@ where
             )?.l()
         })();
         if clear_jni_exception(env) {
-            eprintln!("[VoxP2P] JNI exception looking up MainActivity for {op_name}");
+            tracing::warn!("JNI exception looking up MainActivity for {op_name}");
         }
         match activity {
             Ok(activity) if !activity.is_null() => f(env, &activity),
             Ok(_) => None,
             Err(error) => {
-                eprintln!("[VoxP2P] Failed to get MainActivity for {op_name}: {error}");
+                tracing::warn!("Failed to get MainActivity for {op_name}: {error}");
                 None
             }
         }
@@ -115,19 +115,19 @@ fn call_activity_bool_method(method_name: &str) -> bool {
     with_android_activity(method_name, |env, activity| {
         let res = env.call_method(activity, method_name, "()Z", &[]);
         if clear_jni_exception(env) {
-            eprintln!("[VoxP2P] JNI exception calling MainActivity.{method_name}");
+            tracing::warn!("JNI exception calling MainActivity.{method_name}");
             return Some(false);
         }
         match res {
             Ok(val) => match val.z() {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    eprintln!("[VoxP2P] Unexpected return type from {method_name}: {e:?}");
+                    tracing::warn!("Unexpected return type from {method_name}: {e:?}");
                     Some(false)
                 }
             },
             Err(e) => {
-                eprintln!("[VoxP2P] Failed to call MainActivity.{method_name}: {e:?}");
+                tracing::warn!("Failed to call MainActivity.{method_name}: {e:?}");
                 Some(false)
             }
         }
@@ -137,20 +137,20 @@ fn call_activity_bool_method(method_name: &str) -> bool {
 
 #[cfg(target_os = "android")]
 pub fn set_foreground_call_service(active: bool, title: &str, text: &str) {
-    eprintln!("[VoxP2P] set_foreground_call_service(active={active}, title={title})");
+    tracing::debug!(active, "Updating the Android call foreground service");
     with_android_activity("CallService", |env, activity| {
         if active {
             let j_title = match env.new_string(title) {
                 Ok(s) => {
                     if clear_jni_exception(env) {
-                        eprintln!("[VoxP2P] JNI exception creating title string");
+                        tracing::warn!("JNI exception creating title string");
                         return None;
                     }
                     s
                 }
                 Err(e) => {
                     let _ = clear_jni_exception(env);
-                    eprintln!("[VoxP2P] Failed to create JNI title string: {e:?}");
+                    tracing::warn!("Failed to create JNI title string: {e:?}");
                     return None;
                 }
             };
@@ -158,14 +158,14 @@ pub fn set_foreground_call_service(active: bool, title: &str, text: &str) {
             let j_text = match env.new_string(text) {
                 Ok(s) => {
                     if clear_jni_exception(env) {
-                        eprintln!("[VoxP2P] JNI exception creating text string");
+                        tracing::warn!("JNI exception creating text string");
                         return None;
                     }
                     s
                 }
                 Err(e) => {
                     let _ = clear_jni_exception(env);
-                    eprintln!("[VoxP2P] Failed to create JNI text string: {e:?}");
+                    tracing::warn!("Failed to create JNI text string: {e:?}");
                     return None;
                 }
             };
@@ -181,14 +181,14 @@ pub fn set_foreground_call_service(active: bool, title: &str, text: &str) {
             );
             if clear_jni_exception(env) || res.is_err() {
                 if let Err(e) = res {
-                    eprintln!("[VoxP2P] Failed to call MainActivity.startCallService: {e:?}");
+                    tracing::warn!("Failed to call MainActivity.startCallService: {e:?}");
                 }
             }
         } else {
             let res = env.call_method(activity, "stopCallService", "()V", &[]);
             if clear_jni_exception(env) || res.is_err() {
                 if let Err(e) = res {
-                    eprintln!("[VoxP2P] Failed to call MainActivity.stopCallService: {e:?}");
+                    tracing::warn!("Failed to call MainActivity.stopCallService: {e:?}");
                 }
             }
         }

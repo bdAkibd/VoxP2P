@@ -1121,11 +1121,11 @@ impl RoomSession {
                                     Ok((from, room_msg, sent_at)) => {
                                         let raw = std::str::from_utf8(&msg.content).ok();
                                         if let Err(e) = session.handle_verified_gossip(from, room_msg, sent_at, raw, false).await {
-                                            eprintln!("[Room] Rejected gossip message from {from}: {e}");
+                                            tracing::debug!("Rejected gossip message from {from}: {e}");
                                         }
                                     }
                                     Err(e) => {
-                                        eprintln!("[Room] Dropped unauthenticated gossip message: {e}");
+                                        tracing::debug!("Dropped unauthenticated gossip message: {e}");
                                     }
                                 }
                             }
@@ -1149,7 +1149,7 @@ impl RoomSession {
                                 }
                             }
                             Some(Err(e)) => {
-                                eprintln!("Gossip receiver error: {e}");
+                                tracing::warn!("Gossip receiver error: {e}");
                             }
                             None => break,
                             _ => {}
@@ -1882,8 +1882,8 @@ impl RoomSession {
             };
             match tokio::time::timeout(Duration::from_secs(1), send).await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => eprintln!("[Room] Could not announce departure: {err}"),
-                Err(_) => eprintln!("[Room] Timed out announcing departure"),
+                Ok(Err(err)) => tracing::warn!("Could not announce departure: {err}"),
+                Err(_) => tracing::warn!("Timed out announcing departure"),
             }
             if attempt < 2 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2183,7 +2183,7 @@ impl RoomManager {
                 let recv = self.recv_audio_packets.load(Ordering::Relaxed);
                 let dropped = self.dropped_audio_packets.load(Ordering::Relaxed);
                 if sent > 0 || recv > 0 || dropped > 0 {
-                    println!("[Audio Stats] Sent: {sent} | Received: {recv} | Dropped: {dropped}");
+                    tracing::debug!("Sent: {sent} | Received: {recv} | Dropped: {dropped}");
                 }
             }
         }

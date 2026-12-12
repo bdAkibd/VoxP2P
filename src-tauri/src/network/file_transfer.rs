@@ -344,12 +344,12 @@ pub async fn download_avatar_blob(
                             return;
                         }
                         Err(e) => {
-                            eprintln!("[Avatar] Download get_blob attempt {attempt} failed for {hash_part}: {e}");
+                            tracing::warn!("Download get_blob attempt {attempt} failed for {hash_part}: {e}");
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!("[Avatar] Connect attempt {attempt} failed for {hash_part}: {e}");
+                    tracing::debug!("Connect attempt {attempt} failed for {hash_part}: {e}");
                 }
             }
         }
@@ -530,8 +530,8 @@ impl DirectMessageHandler {
             } => {
                 if let Some(ref claimed) = node_id {
                     if !claimed.is_empty() && claimed != peer_id {
-                        eprintln!(
-                            "[DM] Ignoring ProfileHandshake with mismatched node_id: claimed={claimed}, remote_id={peer_id}"
+                        tracing::debug!(
+                            "Ignoring ProfileHandshake with mismatched node_id: claimed={claimed}, remote_id={peer_id}"
                         );
                         return None;
                     }
@@ -587,8 +587,8 @@ impl DirectMessageHandler {
                 room_ticket,
             } => {
                 if !caller_id.is_empty() && caller_id != peer_id {
-                    eprintln!(
-                        "[DM] Ignoring DirectCallRing with mismatched caller_id: claimed={caller_id}, remote_id={peer_id}"
+                    tracing::debug!(
+                        "Ignoring DirectCallRing with mismatched caller_id: claimed={caller_id}, remote_id={peer_id}"
                     );
                     return None;
                 }
@@ -673,8 +673,8 @@ impl DirectMessageHandler {
                             );
                         }
                     } else {
-                        eprintln!(
-                            "[DM] Rejected MessageEdited for {message_id}: sender_id={} != remote_id={peer_id}",
+                        tracing::debug!(
+                            "Rejected MessageEdited for {message_id}: sender_id={} != remote_id={peer_id}",
                             msg.sender_id
                         );
                         return None;
@@ -700,8 +700,8 @@ impl DirectMessageHandler {
                             );
                         }
                     } else {
-                        eprintln!(
-                            "[DM] Rejected MessageDeleted for {message_id}: sender_id={} != remote_id={peer_id}",
+                        tracing::debug!(
+                            "Rejected MessageDeleted for {message_id}: sender_id={} != remote_id={peer_id}",
                             msg.sender_id
                         );
                         return None;
@@ -771,13 +771,13 @@ impl ProtocolHandler for DirectMessageHandler {
                                     Ok(payload) => {
                                         if let Some(reply) = h.handle_incoming_payload(&pid, payload).await {
                                             if let Err(e) = write_framed_payload(&mut send, &reply).await {
-                                                eprintln!("[DM] Failed to write reply to {pid}: {e}");
+                                                tracing::warn!("Failed to write reply to {pid}: {e}");
                                             }
                                         } else {
                                             let _ = send.finish();
                                         }
                                     }
-                                    Err(e) => eprintln!("[DM] Failed to read framed payload from {pid}: {e}"),
+                                    Err(e) => tracing::warn!("Failed to read framed payload from {pid}: {e}"),
                                 }
                             }).await;
                         };
@@ -994,7 +994,7 @@ impl FileTransferManager {
         pin_blob(store, "attachments", hash).await?;
         let mime = detect_mime_type(&filename);
         let hash_str = hash.to_string();
-        eprintln!("[VoxP2P] Imported attachment '{filename}' into iroh-blobs (hash={hash_str})");
+        tracing::debug!("Imported attachment into blob storage");
 
         // Generate ticket
         let endpoint_opt = self.endpoint.read().await.clone();
@@ -1167,7 +1167,7 @@ impl FileTransferManager {
         let (mut hs_send, mut hs_recv) = match conn.open_bi().await {
             Ok(bi) => bi,
             Err(e) => {
-                eprintln!("[DM] ProfileHandshake open_bi failed for {remote_nid}: {e}");
+                tracing::warn!("ProfileHandshake open_bi failed for {remote_nid}: {e}");
                 return;
             }
         };
@@ -1178,7 +1178,7 @@ impl FileTransferManager {
             avatar_hash: local_profile.avatar_hash,
         };
         if let Err(e) = write_framed_payload(&mut hs_send, &handshake_payload).await {
-            eprintln!("[DM] ProfileHandshake write failed for {remote_nid}: {e}");
+            tracing::warn!("ProfileHandshake write failed for {remote_nid}: {e}");
             return;
         }
 
@@ -1261,7 +1261,7 @@ impl FileTransferManager {
         payload: DmPayload,
     ) -> Result<(), String> {
         let (conn, is_new) = self.get_or_connect_dm(recipient_node_id).await.map_err(|e| {
-            eprintln!("[DM] send_dm_payload connect error: {e}");
+            tracing::warn!("send_dm_payload connect error: {e}");
             e
         })?;
         if is_new {
@@ -1278,7 +1278,7 @@ impl FileTransferManager {
                 if !is_new {
                     let (fresh_conn, _) =
                         self.get_or_connect_dm(recipient_node_id).await.map_err(|e| {
-                            eprintln!("[DM] send_dm_payload reconnect error: {e}");
+                            tracing::warn!("send_dm_payload reconnect error: {e}");
                             e
                         })?;
                     let _ = tokio::time::timeout(DM_ACK_TIMEOUT, self.send_profile_handshake_on_conn(&fresh_conn)).await;
@@ -1287,12 +1287,12 @@ impl FileTransferManager {
                         .await
                     {
                         self.invalidate_dm_connection(recipient_node_id).await;
-                        eprintln!("[DM] send_dm_payload retry failed for {recipient_node_id}: {retry_err}");
+                        tracing::warn!("send_dm_payload retry failed for {recipient_node_id}: {retry_err}");
                         return Err(retry_err);
                     }
                     return Ok(());
                 }
-                eprintln!("[DM] send_dm_payload failed for {recipient_node_id}: {first_err}");
+                tracing::warn!("send_dm_payload failed for {recipient_node_id}: {first_err}");
                 Err(first_err)
             }
         }
@@ -1356,7 +1356,7 @@ impl FileTransferManager {
                 }
                 Err(error) => {
                     if let Some((failures, delay)) = record_peer_backoff_failure(&self.peer_backoff, peer, epoch).await {
-                        eprintln!("[DM] Outbox failure for {peer} (attempt={failures}, retry in {delay}s): {error}");
+                        tracing::warn!("Outbox failure for {peer} (attempt={failures}, retry in {delay}s): {error}");
                     }
                     return Err(error);
                 }
@@ -1444,7 +1444,7 @@ impl FileTransferManager {
                 let peers = match this.db.background().outbox_peers(&author, now).await {
                     Ok(peers) => peers,
                     Err(error) => {
-                        eprintln!("[DM] Could not query outbox: {error}");
+                        tracing::warn!("Could not query outbox: {error}");
                         continue;
                     }
                 };

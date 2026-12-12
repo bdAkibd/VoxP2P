@@ -1,10 +1,11 @@
 pub mod audio;
+mod diagnostics;
 pub mod ipc;
 pub mod network;
 pub mod storage;
 
 #[cfg(desktop)]
-static TRAY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const TRAY_ID: &str = "main-tray";
 
 #[cfg(desktop)]
 fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -27,7 +28,7 @@ fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
 
     let mute_item_clone = mute_item.clone();
 
-    let mut builder = TrayIconBuilder::with_id("main-tray")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| {
@@ -156,9 +157,10 @@ use storage::settings::AppSetting;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    eprintln!("[VoxP2P] Starting VoxP2P runtime");
+    diagnostics::init();
 
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());
 
     #[cfg(desktop)]
@@ -172,11 +174,13 @@ pub fn run() {
 
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| {
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            // Hiding is only safe when the tray icon exists; otherwise the app would be unreachable.
-            if TRAY_READY.load(std::sync::atomic::Ordering::Acquire) {
-                api.prevent_close();
-                let _ = window.hide();
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event
+            && window.label() == "main"
+            && window.app_handle().tray_by_id(TRAY_ID).is_some()
+        {
+            match window.hide() {
+                Ok(()) => api.prevent_close(),
+                Err(error) => tracing::warn!(%error, "Could not hide the main window"),
             }
         }
     });
@@ -184,160 +188,41 @@ pub fn run() {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
 
-    builder
-        .setup(|app| {
-            let app_data_dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&app_data_dir)?;
-            eprintln!("[VoxP2P] Setup initialized with app_data_dir={}", app_data_dir.display());
+    let context = tauri::generate_context!();
+    #[cfg(desktop)]
+    let (context, windows) = {
+        let mut context = context;
+        // Handle desktop WebView creation failures in our startup dialog.
+        let windows = context.config_mut().app.windows.iter_mut()
+            .filter(|window| window.create)
+            .map(|window| {
+                let config = window.clone();
+                window.create = false;
+                config
+            })
+            .collect::<Vec<_>>();
+        (context, windows)
+    };
 
-            let db_path = app_data_dir.join("voxp2p.db");
-            if Database::has_plaintext_header(&db_path)? {
-                return Err(format!(
-                    "This build requires a new encrypted database. Move the old development database \
-                     and its sidecars out of {} before restarting.",
-                    app_data_dir.display()
-                ).into());
-            }
-            let db_key = crate::storage::keystore::load_or_create_db_key()
-                .map_err(|e| format!("Cannot unlock local database: {e}"))?;
-            let db = Database::open_encrypted(&db_path, &db_key).map_err(|e| {
-                format!(
-                    "Failed to open encrypted database at {} (wrong key or corrupted file): {e}",
-                    db_path.display()
-                )
-            })?;
-            let node_manager = NodeManager::new(db.clone(), app_data_dir.clone())
-                .map_err(|e| format!("Failed to initialize node identity: {e}"))?;
-            let room_manager = RoomManager::new(
-                node_manager.clone(),
-                db.clone(),
-                Some(app.handle().clone()),
-            );
-
-            let audio_manager = AudioManager::new(db.clone(), Some(app.handle().clone()));
-
-            let ft_manager = FileTransferManager::with_callbacks(
-                db.clone(),
-                app_data_dir.clone(),
-                Some({
-                    let app_handle = app.handle().clone();
-                    Arc::new(move |p: &crate::ipc::events::TransferProgressPayload| {
-                        use tauri::Emitter;
-                        let _ = app_handle.emit(crate::ipc::events::EVENT_TRANSFER_PROGRESS, p);
-                    })
-                }),
-                Some({
-                    let app_handle = app.handle().clone();
-                    Arc::new(move |m: &crate::storage::models::Message| {
-                        use tauri::Emitter;
-                        let _ = app_handle.emit(
-                            crate::ipc::events::EVENT_CHAT_MESSAGE,
-                            crate::ipc::events::ChatMessagePayload {
-                                message: m.clone(),
-                            },
-                        );
-                    })
-                }),
-                Some(app.handle().clone()),
-            );
-
-            let (_, initial_node_id) = node_manager.get_identity_sync();
-            ft_manager.set_local_node_id_sync(&initial_node_id);
-            audio_manager.set_local_node_id(&initial_node_id);
-
-            // Load saved settings before starting network/audio pipelines
-            if let Ok(settings) = db.get_all_settings() {
-                for (key, value) in settings {
-                    match AppSetting::parse(&key, &value) {
-                        Ok(AppSetting::RnNoise(enabled)) => audio_manager.set_rnnoise(enabled),
-                        Ok(AppSetting::VadThreshold(threshold)) => audio_manager.set_vad_threshold(threshold),
-                        Ok(AppSetting::InputDevice(Some(name))) => {
-                            if let Err(error) = audio_manager.set_input_device(Some(name)) {
-                                eprintln!("[VoxP2P] Failed to apply saved input device: {error}");
-                            }
-                        }
-                        Ok(AppSetting::OutputDevice(Some(name))) => {
-                            if let Err(error) = audio_manager.set_output_device(Some(name)) {
-                                eprintln!("[VoxP2P] Failed to apply saved output device: {error}");
-                            }
-                        }
-                        _ => {}
+    let result = builder
+        .setup(move |app| {
+            let result = setup_application(app).and_then(|()| {
+                #[cfg(desktop)]
+                {
+                    for window in &windows {
+                        tauri::WebviewWindowBuilder::from_config(app, window)
+                            .and_then(|builder| builder.build())
+                            .map_err(|error| format!("Could not open the application window: {error}"))?;
+                    }
+                    if let Err(error) = setup_system_tray(app) {
+                        tracing::warn!(%error, "Could not set up the system tray");
                     }
                 }
-            }
-
-            if let Err(e) = audio_manager.start() {
-                eprintln!("[VoxP2P] Warning: Audio pipeline start failed: {e}");
-            } else {
-                eprintln!("[VoxP2P] Audio pipeline started");
-            }
-
-            let dm_handler = ft_manager.create_dm_handler();
-            let audio_handler = room_manager.create_audio_handler();
-
-            let nm_clone = node_manager.clone();
-            let ft_clone = ft_manager.clone();
-            let rm_clone = room_manager.clone();
-            let am_clone = audio_manager.clone();
-            let app_handle_for_node = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                nm_clone.set_app_handle(app_handle_for_node).await;
-                ft_clone.set_memory_lookup(nm_clone.get_memory_lookup().await).await;
-                rm_clone.set_audio_manager(am_clone).await;
-                {
-                    let ft_avatar = ft_clone.clone();
-                    rm_clone
-                        .set_avatar_cb(Arc::new(move |peer_id, hash| {
-                            let ft = ft_avatar.clone();
-                            let pid = peer_id.to_string();
-                            let h = hash.to_string();
-                            tauri::async_runtime::spawn(async move {
-                                ft.handle_avatar_handshake(&pid, &h).await;
-                            });
-                        }))
-                        .await;
-                }
-
-                // Register DM and Audio handlers BEFORE starting NodeManager/Router
-                if let Err(e) = nm_clone.start_with_handlers(dm_handler, audio_handler).await {
-                    eprintln!("[VoxP2P] Warning: Background P2P node start failed: {e}");
-                } else if let (Some(ep), Some(store)) = (
-                    nm_clone.get_endpoint().await,
-                    nm_clone.get_blobs_store().await,
-                ) {
-                    let node_id = nm_clone.get_node_id().await;
-                    eprintln!("[VoxP2P] Background P2P node started (node_id={node_id})");
-                    ft_clone.set_endpoint_and_store(ep, store, node_id).await;
-                    // Start outbox watcher only after endpoint, blobs_store, and real local_node_id are ready
-                    ft_clone.start_offline_queue_watcher();
-                }
+                Ok(())
             });
-
-            let sync_manager = DeviceSyncManager::new(
-                node_manager.clone(),
-                db.clone(),
-                app_data_dir.clone(),
-                ft_manager.clone(),
-                audio_manager.clone(),
-                Some(app.handle().clone()),
-                node_manager.get_sync_handler(),
-            );
-
-            app.manage(db);
-            app.manage(node_manager);
-            app.manage(room_manager);
-            app.manage(audio_manager);
-            app.manage(ft_manager);
-            app.manage(sync_manager);
-
-            #[cfg(desktop)]
-            {
-                match setup_system_tray(app) {
-                    Ok(()) => TRAY_READY.store(true, std::sync::atomic::Ordering::Release),
-                    Err(e) => eprintln!("Warning: Failed to setup system tray: {e}"),
-                }
+            if let Err(error) = result {
+                show_startup_error(app.handle(), &*error);
             }
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -397,7 +282,183 @@ pub fn run() {
             ensure_audio_started,
             request_mic_permission
         ])
+        .run(context);
 
-        .run(tauri::generate_context!())
-        .expect("error while running voxp2p application");
+    if let Err(error) = result {
+        let message = diagnostics::startup_error_message(&error);
+        #[cfg(desktop)]
+        {
+            rfd::MessageDialog::new()
+                .set_title("VoxP2P could not start")
+                .set_description(&message)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            std::process::exit(1);
+        }
+        #[cfg(not(desktop))]
+        let _ = message;
+    }
+}
+
+fn show_startup_error(app: &tauri::AppHandle, error: &dyn std::fmt::Display) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+    let message = diagnostics::startup_error_message(error);
+    let dialog = app.dialog().message(message)
+        .title("VoxP2P could not start")
+        .kind(MessageDialogKind::Error);
+    let app = app.clone();
+    dialog.show(move |_| app.exit(1));
+}
+
+fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let app_data_dir = app.path().app_data_dir()
+        .map_err(|error| format!("Could not locate the application data directory: {error}"))?;
+    diagnostics::init_file(&app_data_dir);
+    tracing::info!(directory = %app_data_dir.display(), "Starting VoxP2P");
+    std::fs::create_dir_all(&app_data_dir).map_err(|error| {
+        format!("Could not create the application data directory {}: {error}", app_data_dir.display())
+    })?;
+
+    let db_path = app_data_dir.join("voxp2p.db");
+    if Database::has_plaintext_header(&db_path)
+        .map_err(|error| format!("Could not read the database at {}: {error}", db_path.display()))?
+    {
+        return Err(format!(
+            "This build requires a new encrypted database. Move the old development database \
+             and its sidecars out of {} before restarting.",
+            app_data_dir.display()
+        ).into());
+    }
+    let db_key = crate::storage::keystore::load_or_create_db_key()
+        .map_err(|e| format!("Cannot unlock local database: {e}"))?;
+    let db = Database::open_encrypted(&db_path, &db_key).map_err(|e| {
+        format!(
+            "Failed to open encrypted database at {} (wrong key or corrupted file): {e}",
+            db_path.display()
+        )
+    })?;
+    let node_manager = NodeManager::new(db.clone(), app_data_dir.clone())
+        .map_err(|e| format!("Failed to initialize node identity: {e}"))?;
+    let room_manager = RoomManager::new(
+        node_manager.clone(),
+        db.clone(),
+        Some(app.handle().clone()),
+    );
+
+    let audio_manager = AudioManager::new(db.clone(), Some(app.handle().clone()));
+    let ft_manager = FileTransferManager::with_callbacks(
+        db.clone(),
+        app_data_dir.clone(),
+        Some({
+            let app_handle = app.handle().clone();
+            Arc::new(move |p: &crate::ipc::events::TransferProgressPayload| {
+                use tauri::Emitter;
+                let _ = app_handle.emit(crate::ipc::events::EVENT_TRANSFER_PROGRESS, p);
+            })
+        }),
+        Some({
+            let app_handle = app.handle().clone();
+            Arc::new(move |m: &crate::storage::models::Message| {
+                use tauri::Emitter;
+                let _ = app_handle.emit(
+                    crate::ipc::events::EVENT_CHAT_MESSAGE,
+                    crate::ipc::events::ChatMessagePayload {
+                        message: m.clone(),
+                    },
+                );
+            })
+        }),
+        Some(app.handle().clone()),
+    );
+
+    let (_, initial_node_id) = node_manager.get_identity_sync();
+    ft_manager.set_local_node_id_sync(&initial_node_id);
+    audio_manager.set_local_node_id(&initial_node_id);
+
+    // Load saved settings before starting network/audio pipelines.
+    if let Ok(settings) = db.get_all_settings() {
+        for (key, value) in settings {
+            match AppSetting::parse(&key, &value) {
+                Ok(AppSetting::RnNoise(enabled)) => audio_manager.set_rnnoise(enabled),
+                Ok(AppSetting::VadThreshold(threshold)) => audio_manager.set_vad_threshold(threshold),
+                Ok(AppSetting::InputDevice(Some(name))) => {
+                    if let Err(error) = audio_manager.set_input_device(Some(name)) {
+                        tracing::warn!("Failed to apply saved input device: {error}");
+                    }
+                }
+                Ok(AppSetting::OutputDevice(Some(name))) => {
+                    if let Err(error) = audio_manager.set_output_device(Some(name)) {
+                        tracing::warn!("Failed to apply saved output device: {error}");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Err(e) = audio_manager.start() {
+        tracing::warn!("Audio pipeline start failed: {e}");
+    } else {
+        tracing::info!("Audio pipeline started");
+    }
+
+    let dm_handler = ft_manager.create_dm_handler();
+    let audio_handler = room_manager.create_audio_handler();
+
+    let nm_clone = node_manager.clone();
+    let ft_clone = ft_manager.clone();
+    let rm_clone = room_manager.clone();
+    let am_clone = audio_manager.clone();
+    let app_handle_for_node = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        nm_clone.set_app_handle(app_handle_for_node).await;
+        ft_clone.set_memory_lookup(nm_clone.get_memory_lookup().await).await;
+        rm_clone.set_audio_manager(am_clone).await;
+        {
+            let ft_avatar = ft_clone.clone();
+            rm_clone
+                .set_avatar_cb(Arc::new(move |peer_id, hash| {
+                    let ft = ft_avatar.clone();
+                    let pid = peer_id.to_string();
+                    let h = hash.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        ft.handle_avatar_handshake(&pid, &h).await;
+                    });
+                }))
+                .await;
+        }
+
+        // Register DM and audio handlers before starting the node and router.
+        if let Err(e) = nm_clone.start_with_handlers(dm_handler, audio_handler).await {
+            tracing::warn!("Background P2P node start failed: {e}");
+        } else if let (Some(ep), Some(store)) = (
+            nm_clone.get_endpoint().await,
+            nm_clone.get_blobs_store().await,
+        ) {
+            let node_id = nm_clone.get_node_id().await;
+            tracing::info!("Background P2P node started (node_id={node_id})");
+            ft_clone.set_endpoint_and_store(ep, store, node_id).await;
+            // Start outbox watcher only after endpoint, blobs_store, and real local_node_id are ready
+            ft_clone.start_offline_queue_watcher();
+        }
+    });
+
+    let sync_manager = DeviceSyncManager::new(
+        node_manager.clone(),
+        db.clone(),
+        app_data_dir.clone(),
+        ft_manager.clone(),
+        audio_manager.clone(),
+        Some(app.handle().clone()),
+        node_manager.get_sync_handler(),
+    );
+
+    app.manage(db);
+    app.manage(node_manager);
+    app.manage(room_manager);
+    app.manage(audio_manager);
+    app.manage(ft_manager);
+    app.manage(sync_manager);
+    Ok(())
 }

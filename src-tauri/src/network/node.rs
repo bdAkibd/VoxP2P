@@ -56,7 +56,7 @@ fn init_android_dns_jni_context() {
             // calling `iroh::dns::install_android_jni_context` would re-initialize it and panic.
             return;
         }
-        eprintln!("Warning: ndk_context not initialized; skipping iroh Android DNS JNI context setup");
+        tracing::warn!("ndk_context not initialized; skipping iroh Android DNS JNI context setup");
     });
 }
 
@@ -386,8 +386,8 @@ impl NodeManager {
         }
 
         state.status = NodeStatus::Starting;
-        eprintln!(
-            "[VoxP2P] Starting P2P node (node_id={})",
+        tracing::info!(
+            "Starting P2P node (node_id={})",
             state.secret_key.public()
         );
         self.publish_network_status(NodeNetworkStatus {
@@ -419,15 +419,15 @@ impl NodeManager {
             MdnsAddressLookup::start(secret_key.public(), memory_lookup.clone())
         })) {
             Ok(Ok(mdns)) => {
-                eprintln!("[VoxP2P] LAN mDNS discovery started");
+                tracing::info!("LAN mDNS discovery started");
                 Some(mdns)
             }
             Ok(Err(e)) => {
-                eprintln!("[VoxP2P] Warning: LAN mDNS discovery unavailable: {e}");
+                tracing::warn!("LAN mDNS discovery unavailable: {e}");
                 None
             }
             Err(_) => {
-                eprintln!("[VoxP2P] Warning: LAN mDNS discovery panicked during startup; continuing without mDNS");
+                tracing::warn!("LAN mDNS discovery panicked during startup; continuing without mDNS");
                 None
             }
         };
@@ -442,7 +442,7 @@ impl NodeManager {
 
         let endpoint = match builder.bind().await {
             Ok(ep) => {
-                eprintln!("[VoxP2P] iroh Endpoint bound (node_id={})", ep.id());
+                tracing::info!("iroh Endpoint bound (node_id={})", ep.id());
                 ep
             }
             Err(e) => {
@@ -450,10 +450,10 @@ impl NodeManager {
                     mdns.shutdown();
                 }
                 if let Err(error) = blobs_store.shutdown().await {
-                    eprintln!("[VoxP2P] Failed to close attachment store: {error}");
+                    tracing::warn!("Failed to close attachment store: {error}");
                 }
                 let err_msg = format!("Failed to bind iroh endpoint: {e}");
-                eprintln!("[VoxP2P] {err_msg}");
+                tracing::warn!("{err_msg}");
                 state.status = NodeStatus::Error(err_msg.clone());
                 self.publish_network_status(NodeNetworkStatus {
                     status: "Error".to_string(),

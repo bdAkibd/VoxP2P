@@ -196,12 +196,12 @@ impl AddressLookup for MdnsAddressLookup {
         match build_mdns_service_info(self.local_node_id, &addrs, relay.as_ref()) {
             Ok(Some(info)) => {
                 if let Err(e) = self.daemon.register(info) {
-                    eprintln!("Warning: mDNS service registration failed: {e}");
+                    tracing::warn!("mDNS service registration failed: {e}");
                 }
             }
             Ok(None) => {}
             Err(e) => {
-                eprintln!("Warning: {e}");
+                tracing::warn!("{e}");
             }
         }
     }

@@ -139,7 +139,7 @@ impl AudioManager {
     fn refresh_stream_demand(&self) {
         let generation = self.recovery_generation.load(Ordering::Acquire);
         for error in self.recover_streams(false, generation).into_iter().flatten() {
-            eprintln!("[VoxP2P] Audio device: {error}");
+            tracing::warn!("Audio device: {error}");
         }
     }
 
@@ -150,7 +150,7 @@ impl AudioManager {
         }
         let generation = self.recovery_generation.fetch_add(1, Ordering::AcqRel) + 1;
         for error in self.recover_streams(false, generation).into_iter().flatten() {
-            eprintln!("[VoxP2P] Audio startup: {error}");
+            tracing::warn!("Audio startup: {error}");
         }
 
         self.levels_cancel.store(false, Ordering::Release);
@@ -168,7 +168,7 @@ impl AudioManager {
 
         let generation = self.recovery_generation.load(Ordering::Acquire);
         for error in self.recover_streams(false, generation).into_iter().flatten() {
-            eprintln!("[VoxP2P] Audio restart: {error}");
+            tracing::warn!("Audio restart: {error}");
         }
         Ok(())
     }
@@ -219,7 +219,7 @@ impl AudioManager {
                 for (previous, current) in last_errors.iter_mut().zip(errors) {
                     if *previous != current {
                         if let Some(error) = &current {
-                            eprintln!("[VoxP2P] Audio recovery: {error}");
+                            tracing::warn!("Audio recovery: {error}");
                         }
                         *previous = current;
                     }
@@ -338,7 +338,7 @@ impl AudioManager {
 
 
     pub fn stop(&self) {
-        eprintln!("[VoxP2P] Stopping AudioManager");
+        tracing::info!("Stopping AudioManager");
         self.is_running.store(false, Ordering::Release);
         self.levels_cancel.store(true, Ordering::Release);
 
@@ -417,7 +417,7 @@ impl AudioManager {
 
         // Persist to contacts SQLite database table
         if let Err(e) = self.db.update_contact_volume(node_id, clamped as f64) {
-            eprintln!("Warning: Failed to persist contact volume to database: {e}");
+            tracing::warn!("Failed to persist contact volume to database: {e}");
         }
 
         Ok(())

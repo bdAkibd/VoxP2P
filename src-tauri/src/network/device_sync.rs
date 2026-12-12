@@ -193,7 +193,7 @@ impl SyncHostSession {
         let (mut send, mut recv) = match connection.accept_bi().await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("Failed to accept sync bi-stream: {e}");
+                tracing::warn!("Failed to accept sync bi-stream: {e}");
                 return;
             }
         };
@@ -211,7 +211,7 @@ impl SyncHostSession {
         let Ok((Some(local_profile), contacts, messages, approved_contacts)) = self.db.run(|db| {
             Ok((db.get_local_profile()?, db.get_contacts()?, db.get_all_messages()?, db.get_approved_dm_contacts()?))
         }).await else {
-            eprintln!("Could not read the local profile and history for sync");
+            tracing::warn!("Could not read the local profile and history for sync");
             return;
         };
 
@@ -237,7 +237,7 @@ impl SyncHostSession {
         let bundle_bytes = match serde_json::to_vec(&bundle) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("Failed to serialize sync bundle: {e}");
+                tracing::warn!("Failed to serialize sync bundle: {e}");
                 return;
             }
         };
@@ -245,7 +245,7 @@ impl SyncHostSession {
         let encrypted = match encrypt_sync_bundle(&self.key, &bundle_bytes) {
             Ok(enc) => enc,
             Err(e) => {
-                eprintln!("Failed to encrypt sync bundle: {e}");
+                tracing::warn!("Failed to encrypt sync bundle: {e}");
                 return;
             }
         };
