@@ -16,6 +16,14 @@ vite.config.ts.timestamp-*
 
 # Tauri
 /src-tauri/gen/schemas
+voxp2p_crash.log
+
+# Android builds and signing
+*.keystore
+*.jks
+/src-tauri/gen/android/.gradle/
+/src-tauri/gen/android/app/build/
+/src-tauri/gen/android/local.properties
 
 # OS / Editor
 .DS_Store
