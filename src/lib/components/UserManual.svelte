@@ -63,25 +63,21 @@
     <!-- Illustrated Section Visual Diagram -->
     <div class="diagram-container">
       {#if activeSectionIndex === 0}
-        <!-- Section 1 Diagram: Serverless Topology vs Centralized -->
+        <!-- Section 1 Diagram: peer connection -->
         <div class="diagram-box">
           <div class="topology-grid">
             <div class="topo-card peer-node left">
               <span class="topo-icon">💻</span>
               <span class="topo-name">Peer A (You)</span>
               <span class="topo-detail">Ed25519 Node ID</span>
-              <span class="topo-detail">Local SQLite DB</span>
+              <span class="topo-detail">SQLCipher</span>
             </div>
 
             <div class="topo-middle">
               <div class="connection-line">
-                <span class="mesh-badge">QUIC Encrypted Streams</span>
+                <span class="mesh-badge">{t("chat.transportQuic")}</span>
                 <div class="double-arrow">◀─────────▶</div>
-                <span class="mesh-sub">100% Serverless Mesh</span>
-              </div>
-              <div class="serverless-callout">
-                <span class="cross-icon">🚫</span>
-                <span class="cross-text">No Central Server / Cloud</span>
+                <span class="mesh-sub">{t("settings.natType")}</span>
               </div>
             </div>
 
@@ -89,7 +85,7 @@
               <span class="topo-icon">📱</span>
               <span class="topo-name">Peer B (Contact)</span>
               <span class="topo-detail">Ed25519 Node ID</span>
-              <span class="topo-detail">Local SQLite DB</span>
+              <span class="topo-detail">SQLCipher</span>
             </div>
           </div>
         </div>
@@ -101,7 +97,7 @@
             <div class="pipeline-step">
               <span class="step-icon">🎤</span>
               <span class="step-title">Microphone</span>
-              <span class="step-desc">CPAL / AAudio Hardware</span>
+              <span class="step-desc">CPAL</span>
             </div>
             <span class="pipe-arrow">➜</span>
             <div class="pipeline-step highlight">
@@ -119,13 +115,13 @@
             <div class="pipeline-step">
               <span class="step-icon">🎵</span>
               <span class="step-title">Opus Codec</span>
-              <span class="step-desc">20ms Frame Ultra-low Latency</span>
+              <span class="step-desc">48 kHz · 20 ms · 32 kbit/s</span>
             </div>
             <span class="pipe-arrow">➜</span>
             <div class="pipeline-step success">
               <span class="step-icon">🔊</span>
               <span class="step-title">QUIC Mesh</span>
-              <span class="step-desc">UDP Direct & DERP Relay</span>
+              <span class="step-desc">{t("settings.natType")}</span>
             </div>
           </div>
         </div>
@@ -148,14 +144,13 @@
             <span class="pipe-arrow">➜</span>
             <div class="sf-box sync">
               <span class="sf-icon">⚡</span>
-              <span class="sf-title">Peer Online Event</span>
-              <span class="sf-sub">NAT Hole Punching Established</span>
+              <span class="sf-title">Delivery Retry</span>
             </div>
             <span class="pipe-arrow">➜</span>
             <div class="sf-box delivered">
               <span class="sf-icon">✓✓</span>
               <span class="sf-title">Delivered</span>
-              <span class="sf-sub">Instant Receipt Confirmed</span>
+              <span class="sf-sub">Receipt Confirmed</span>
             </div>
           </div>
         </div>
@@ -167,7 +162,7 @@
             <div class="blob-card">
               <span class="blob-icon">📁</span>
               <span class="blob-label">Source File</span>
-              <span class="blob-note">Any size • No cloud limits</span>
+              <span class="blob-note">≤ 512 MiB</span>
             </div>
             <span class="pipe-arrow">➜</span>
             <div class="blob-card highlight">
@@ -198,15 +193,14 @@
             <div class="pair-step-box highlight">
               <span class="step-num">2</span>
               <span class="step-pic">📱📷</span>
-              <span class="step-txt">Phone: Scan with Camera</span>
-              <span class="step-sub">p2psync:// Handshake</span>
+              <span class="step-txt">{t("settings.qrImportTitle")}</span>
+              <span class="step-sub">p2psync://</span>
             </div>
             <span class="pipe-arrow">➜</span>
             <div class="pair-step-box success">
               <span class="step-num">3</span>
               <span class="step-pic">✨</span>
-              <span class="step-txt">Instant Sync</span>
-              <span class="step-sub">Keys, Contacts, Chats Cloned</span>
+              <span class="step-txt">{t("settings.importSync")}</span>
             </div>
           </div>
         </div>
@@ -218,7 +212,7 @@
             <div class="android-card">
               <span class="and-icon">🔔</span>
               <span class="and-title">Foreground Service</span>
-              <span class="and-desc">Sticky notification keeps process priority high</span>
+              <span class="and-desc">Call notification</span>
             </div>
             <div class="android-card highlight">
               <span class="and-icon">🔋</span>
@@ -227,8 +221,8 @@
             </div>
             <div class="android-card success">
               <span class="and-icon">🎙️</span>
-              <span class="and-title">AAudio Audio Focus</span>
-              <span class="and-desc">Low-latency hardware stream retained in background</span>
+              <span class="and-title">Android 10+</span>
+              <span class="and-desc">API 29+</span>
             </div>
           </div>
         </div>
@@ -516,18 +510,6 @@
   .mesh-sub {
     font-size: 0.72rem;
     color: var(--text-muted);
-  }
-
-  .serverless-callout {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    background: rgba(239, 68, 68, 0.12);
-    border: 1px solid rgba(239, 68, 68, 0.35);
-    border-radius: 4px;
-    font-size: 0.75rem;
-    color: #fca5a5;
   }
 
   /* Audio Pipeline (Section 2) */

@@ -613,7 +613,7 @@
           {t("chat.callAction")}
         </button>
       {/if}
-      <span class="chat-encryption-badge">{t("chat.p2pEncrypted")}</span>
+      <span class="chat-encryption-badge">{t("chat.transportQuic")}</span>
     </div>
   </div>
 
@@ -728,7 +728,7 @@
                   <span class="invite-icon">📞</span>
                   <div class="invite-text-wrap">
                     <span class="invite-title">{t("chat.callInvitation")}</span>
-                    <span class="invite-sub">{t("chat.meshRoomSub")}</span>
+                    <span class="invite-sub">{t("chat.roomInvitationLabel")}</span>
                   </div>
                 </div>
                 {#if onJoinRoom}

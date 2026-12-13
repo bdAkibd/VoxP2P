@@ -85,7 +85,7 @@ export interface TranslationSchema {
     directPrefix: string;
     callAction: string;
     callActionTitle: string;
-    p2pEncrypted: string;
+    transportQuic: string;
     emptyChatDesc: string;
     statusDelivered: string;
     statusQueued: string;
@@ -94,7 +94,7 @@ export interface TranslationSchema {
     editedTooltip: string;
     applyTheme: string;
     callInvitation: string;
-    meshRoomSub: string;
+    roomInvitationLabel: string;
     joinCall: string;
     attachmentFallback: string;
     download: string;

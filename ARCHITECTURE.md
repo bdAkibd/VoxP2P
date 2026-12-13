@@ -1,98 +1,44 @@
-# Architecture Specification
+# VoxP2P architecture
 
-## Framework
-- **Tauri v2** – supports Desktop (Windows, Linux, macOS) and Mobile (Android, iOS).
+VoxP2P ships a Svelte 5 and TypeScript interface in Tauri 2 on Windows, Linux, macOS, and Android. Rust handles networking, audio, and local storage. Tauri IPC carries commands, chat events, and audio meters. Call audio stays in the Rust pipeline.
 
-## Frontend
-- **Svelte 5** + **TypeScript** + **Vite**
-- **CSS Custom Properties** for dynamic theming.
+## Network and identity
 
-## Backend (Rust Core)
-- **Networking (100% Serverless)**: `iroh` (Ed25519 `NodeId` identity, Mainline DHT & Pkarr discovery, QUIC NAT hole‑punching, public relay fallback), `iroh-gossip` (room state & text broadcast), `iroh-blobs` (chunked BLAKE3 file/media/avatar transfers).
-- **Network Routing**: iroh manages its UDP sockets and uses system network routing. LAN discovery uses `mdns-sd` (`MdnsAddressLookup`).
-- **Audio Pipeline**: `cpal` (cross‑platform audio I/O), `nnnoiseless` (RNNoise noise suppression), `audiopus` (Opus 24‑64 kbps encoding/decoding), custom lock‑free ring buffer (`ringbuf`) for jitter buffer and PCM audio mixing. Audio never passes through Tauri IPC — only lightweight volume‑level arrays (every 50 ms) and control commands cross IPC.
-- **Call Topology & Host Migration**: Full‑mesh P2P audio via QUIC Unreliable Datagrams. If two peers have strict Symmetric NAT, the current Room Host acts as a lightweight UDP packet relay between them. Deterministic Host Migration: peers are ordered by `(join_timestamp, node_id)`. If the Host heartbeat times out (2000 ms), all peers deterministically promote the next peer in order. Manual host transfer via signed `TransferHost { target_node_id }` gossip message.
-- **Storage**: `rusqlite` (with `bundled` feature so SQLite compiles on Windows/Android without system libs) for contacts, offline message queue, and chat history. Local `themes.json` for custom UI palettes.
+- [NodeManager](src-tauri/src/network/node.rs) initializes iroh 1.4.1 with `presets::N0`, `MemoryLookup`, and LAN mDNS when available. It registers the message, room, attachment, audio, and pairing protocols on the same endpoint. Connection and relay status are reported asynchronously to the UI.
+- The n0 preset publishes and looks up peer addressing information via DNS/Pkarr and configures public QUIC relays. Peers prefer direct paths, including NAT traversal. An iroh relay forwards encrypted QUIC traffic and handles transport metadata. The system routes the underlying sockets.
+- [LAN mDNS](src-tauri/src/network/mdns.rs) advertises `_voxp2p._udp.local.` with the public Node ID, socket addresses, and a relay URL when available. Nearby devices can read those records. The app starts the service automatically when supported and has no in-app disable switch. If startup fails, the other lookup paths remain available.
+- Each endpoint's identity is an Ed25519 Node ID. Direct-message handlers derive sender identity from the authenticated QUIC connection. Direct audio accepts the remote endpoint as its source. In private calls, the ticket binds the caller and recipient. QR pairing verifies the host identity carried in the ticket and uses a one-time token to authorize the transfer.
 
-## P2P Connectivity, DM Outbox & Synchronization Contracts
-To avoid connection failures, race conditions, and message loss across desktop and mobile nodes, all networking and storage changes must adhere to the following invariants:
+## Rooms, messaging, and voice
 
-1. **Identity & Peer Authentication**:
-   - Remote peer identity on incoming QUIC connections (`DM_ALPN`, `AUDIO_ALPN`, `SYNC_ALPN`) MUST be derived from and verified against the TLS-authenticated `connection.remote_id()` rather than trusting self-reported JSON fields (`node_id`, `sender_id`, `caller_id`).
-   - On `MessageEdited` and `MessageDeleted`, verify that the remote peer matches the original `sender_id` of the target message in SQLite before mutating local state.
+- [Rooms](src-tauri/src/network/room.rs) use iroh-gossip. The lobby topic is public. Private rooms and 1-on-1 calls derive their topics from a random secret included in the invitation. Gossip messages are signed and checked for topic, signer, freshness, and replay. QUIC encrypts individual peer links. Gossip payloads do not have a separate group encryption layer.
+- Hosts send a heartbeat about every 700 ms. Heartbeats carry a host term and roster digest. Peers request signed presence proofs to reconcile missing members. Explicit departures and approximately 10-second presence and host timeouts drive roster updates and host migration. Host election uses the lowest eligible Node ID, and the current host can sign a manual transfer.
+- [Direct messages](src-tauri/src/network/file_transfer.rs) normalize the conversation ID to the other device's Node ID. Incoming messages also take their sender ID from the authenticated connection. Edits and deletions require the original author and matching conversation. The endpoint, blob store, and local identity are ready before the outbox starts. Durable DM operations use a SQLite outbox, per-peer workers, exponential backoff, and matching acknowledgements. The DM handler reuses connections and serves multiple streams concurrently. Room messages and attachment announcements use gossip. The frontend deduplicates messages by ID.
+- [Audio capture](src-tauri/src/audio/capture.rs) uses CPAL and resamples to 48 kHz mono. Voice gating uses RNNoise speech probability when noise suppression is on and signal level otherwise. Opus encodes 20 ms frames with a 32 kb/s target. The app has no acoustic echo cancellation or network-adaptive encoder bitrate.
+- Audio travels in QUIC datagrams. A group room host may forward encoded audio and can read the Opus payloads it forwards. This application-level forwarding is distinct from an iroh transport relay. The [per-peer jitter buffer](src-tauri/src/audio/mixer.rs) reorders packets, adapts the playout delay, and uses Opus packet-loss concealment before volume scaling and mixing.
 
-2. **Message `chat_id` & Storage Invariants (`src-tauri/src/storage/db.rs`)**:
-   - **Outgoing DM**: `chat_id = recipient_node_id`, `sender_id = local_node_id`, `delivered = 0`.
-   - **Incoming DM** (`DirectMessageHandler`): MUST normalize `message.chat_id = peer_id` (the sender's authenticated `NodeId`) and `message.sender_id = peer_id` before inserting into SQLite and emitting UI events, so sender and receiver both index the 1-on-1 conversation under the peer's `NodeId`.
-   - **Room chat**: `chat_id = room_id`.
-   - Message IDs must be collision-free even under sub-millisecond burst sends (monotonic counter or random suffix in addition to timestamp).
-   - `get_messages_for_chat(chat_id, limit)` must return the **latest** `limit` messages ordered chronologically (`ASC`) rather than the oldest `limit` messages.
-   - Avatar paths must be consistent across modules (`<app_data_dir>/avatars/<hash>.png` in both `file_transfer.rs` and `device_sync.rs`).
+## Storage and pairing
 
-3. **DM Connection Lifecycle & Outbox Worker (`src-tauri/src/network/file_transfer.rs`)**:
-   - **Startup order (`src-tauri/src/lib.rs`)**: Register `DirectMessageHandler` and `AudioProtocolHandler` on `NodeManager` *before* `NodeManager::start()` spawns the `Router`, and initialize `FileTransferManager` with endpoint, store, and real `local_node_id` *before* starting the outbox watcher.
-   - **No dropped notifications**: Outbox wakeups must use a permit-storing mechanism (`Notify::notify_one()` or per-peer command channel) instead of `notify_waiters()`, so notifications arriving mid-flush are never lost.
-   - **No Head-of-Line blocking & per-peer serialization**: `sync_outbox` must fan out across contacts concurrently while guarding each `recipient_node_id` with a per-peer lock/worker so two flushes never race on `peer_backoff`. Explicitly queued user messages or incoming connections from a peer must cancel that peer's active backoff immediately.
-   - **Connection timeouts & pooling**: Cold `endpoint.connect` over `presets::N0` (Pkarr + Relay + QUIC handshake) requires at least `10s–12s` timeout (not `4s`). Active `DM_ALPN` connections should be cached/reused per `NodeId` and incoming bi-streams handled concurrently (`tokio::spawn` per stream), avoiding repeated `ProfileHandshake` round-trips per message.
-   - **Reliable one-shot control frames**: `send_dm_payload` (`DirectCallRing`, `MessageEdited`, `MessageDeleted`) must wait for an acknowledgement or stream completion (`send.stopped().await` / response) before dropping the `Connection`.
+| Data | Current storage and behavior |
+| --- | --- |
+| Profiles, contacts, messages, settings, and outbox | `voxp2p.db` uses `rusqlite` with bundled SQLCipher and vendored OpenSSL. Startup sets the key and queries `sqlite_master` to validate it. A failed key or database open stops setup. The DB uses WAL and numbered schema migrations. History pages use a `(timestamp, id)` cursor, and async commands dispatch queries to the blocking pool. |
+| Database key | The independently generated 32-byte key is stored in Windows Credential Manager, macOS Keychain, or Linux Secret Service. On Android an AES-GCM key held by Android Keystore wraps it, and private SharedPreferences hold the wrapped value. |
+| Node secret | The Ed25519 secret key lives in the encrypted profile row. QR pairing can import that identity intentionally. |
+| Attachments and other files | The app loads `FsStore` from `<app_data_dir>/blobs`. Imported attachments and cached downloads are pinned so they survive restart. Startup reports an error if the store fails to open. `MemStore` is used by tests. These files are outside SQLCipher, as are avatar image files under `avatars/`, saved download files, and `themes.json`. |
 
-4. **Peer Discovery & Transport (`src-tauri/src/network/node.rs`)**:
-   - `NodeManager::start` should monitor `endpoint.online()` asynchronously (without blocking app startup) and emit node/relay connectivity status to the UI.
-   - Populate `MemoryLookup` whenever peer `EndpointAddr`s are learned (tickets, sync, live connections) and add LAN mDNS discovery (`mdns-sd` or `iroh` address lookup) so peers on the same network connect without relying on external `dns.iroh.link` / public relays.
-   - On Android, initialize `iroh::dns::install_android_jni_context` before binding the `Endpoint`.
+[Device pairing](src-tauri/src/network/device_sync.rs) exports a structured bundle containing the identity, profile avatar when available, contacts, approved DM contacts, and chat messages. The host checks a one-use token in the QR code or `p2psync://` string. The token expires after 120 seconds and derives the ChaCha20-Poly1305 bundle key. The receiving device verifies the imported identity, replaces its local profile, merges history in one database transaction, and rebinds the endpoint. The bundle carries attachment metadata in the messages. Blob contents remain in the file transfer system.
 
-5. **Room / Lobby & UI Consistency (`src-tauri/src/network/room.rs`, `src/routes/+page.svelte`)**:
-   - Never route `"lobby"` (or non-`PublicKey` chat IDs) into the DM outbox when no room session is active.
-   - Room `attach_file` must broadcast via `room.broadcast_gossip(...)`, not only the internal `broadcast_tx`.
-   - In `RoomSession`, re-announce `PeerJoined` on `iroh_gossip::api::Event::NeighborUp` and defer host-timeout migration until gossip mesh connectivity is established.
-   - Deduplicate backend-to-frontend chat events (`chat://message-received` vs `voxp2p://chat-message`) and expose real node/peer connectivity state in the UI.
+## Android build and runtime
 
-## Android & Mobile Build Configuration
+The minimum is **Android 10 / API 29**. The [Android workflow](.github/workflows/android.yml) uses JDK 17, Android SDK Platform 34, Build Tools 34.0.0, NDK 29.0.14206865, and the ARM64, ARMv7, and x86_64 Rust targets. The native project in `src-tauri/gen/android` contains the keystore and call service code.
 
-### Prerequisites
-- **Android Studio** & **Android SDK** (API Level 24+ / Android 7.0+ minimum, API Level 34 recommended)
-- **Android NDK** (version 26+ or r25c+)
-- **Java Development Kit (JDK 17+)**
-- Set environment variables:
-  ```bash
-  export ANDROID_HOME="$HOME/Android/Sdk" # Linux/macOS
-  export NDK_HOME="$ANDROID_HOME/ndk/<ndk_version>"
-  # Windows PowerShell:
-  # $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-  # $env:NDK_HOME = "$env:ANDROID_HOME\ndk\<ndk_version>"
-  ```
-- Install Rust target architectures:
-  ```bash
-  rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
-  ```
+Set `ANDROID_HOME` to your SDK directory and `NDK_HOME` to the installed NDK. Example for Windows PowerShell:
 
-### Initialization & Build Commands
-1. **Initialize Android Project**:
-   ```bash
-   npx tauri android init
-   ```
-   Generates the Gradle wrapper and native Android container in `src-tauri/gen/android`.
+```powershell
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:NDK_HOME = "$env:ANDROID_HOME\ndk\29.0.14206865"
+```
 
-2. **Run in Development / Debug on Device or Emulator**:
-   ```bash
-   npx tauri android dev
-   ```
+Use `npm run tauri android dev` with a connected device or emulator and `npm run tauri android build -- --apk --target aarch64` for an ARM64 APK. Build outputs are under `src-tauri/gen/android/app/build/outputs/apk/`.
 
-3. **Build Release APKs and Android App Bundles (AAB)**:
-   ```bash
-   npx tauri android build
-   ```
-   To build specifically for 64-bit ARM devices (most modern phones):
-   ```bash
-   npx tauri android build --target aarch64-linux-android
-   ```
-   The built APK is saved to:
-   `src-tauri/gen/android/app/build/outputs/apk/release/app-release-unsigned.apk`
-
-### Android Permissions & Mobile Capabilities
-Configured in `src-tauri/gen/android/app/src/main/AndroidManifest.xml` and `src-tauri/capabilities/mobile.json`:
-- **`RECORD_AUDIO` & `MODIFY_AUDIO_SETTINGS`**: Enables low-latency Opus microphone capture via `cpal` (AAudio / OpenSL ES backend via `ndk`).
-- **`FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_MICROPHONE` / `WAKE_LOCK`**: Keeps background voice calls alive with a persistent notification in the Android shade and prevents CPU sleep during calls.
-- **`INTERNET` & `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` & `CHANGE_WIFI_MULTICAST_STATE`**: Serverless P2P QUIC hole-punching, gossip broadcast, blob synchronization, and local Wi-Fi mDNS peer discovery.
-- **`CAMERA`**: End-to-end QR code account and database cloning via `@tauri-apps/plugin-barcode-scanner` (with fallback to camera stream).
-- **CI/CD Automation**: `.github/workflows/android.yml` compiles APK packages on `ubuntu-latest` with JDK 17, NDK 26.1, Rust targets (`aarch64`, `armv7`, `x86_64`), uploads artifacts and publishes GitHub Releases on `v*` tags.
+The app requests microphone access when joining or calling, camera access when scanning a pairing code, and notification permission where Android requires it. Active calls use a microphone foreground service and partial wake lock. The Android manifest disables app backups and the extraction rules exclude database and preference data from cloud backup and device transfer.
