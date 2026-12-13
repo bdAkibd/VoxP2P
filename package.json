@@ -1,6 +1,6 @@
 {
   "name": "voxp2p",
-  "version": "0.1.0",
+  "version": "0.6.1",
   "description": "Open-source, 100% serverless P2P voice & text chat application",
   "type": "module",
   "scripts": {
