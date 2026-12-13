@@ -397,6 +397,11 @@ export const ru: TranslationSchema = {
     scanQr: "Сканировать QR-код",
   },
   notifications: {
+    addContactFailed: "Не удалось добавить контакт",
+    joinRoomFailed: "Не удалось войти в комнату",
+    startCallFailed: "Не удалось начать звонок",
+    acceptCallFailed: "Не удалось принять звонок",
+    leaveCallFailed: "Не удалось выйти из звонка",
     incomingCallTitle: "Входящий звонок 1-на-1",
     fromCaller: "От: {name}",
     directCallBadge: "Прямой зашифрованный P2P-голос",

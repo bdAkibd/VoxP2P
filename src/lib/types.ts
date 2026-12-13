@@ -62,10 +62,9 @@ export interface MessageDeletedPayload {
 }
 
 export interface AudioDeviceInfo {
+  id: string;
   name: string;
   is_default: boolean;
-  channels: number;
-  sample_rate: number;
 }
 
 export interface AudioDevicesResponse {

@@ -29,9 +29,9 @@
     isMuted: boolean;
     isDeafened: boolean;
     onOpenSettings: () => void;
-    onJoinRoom: (roomId: string) => void;
+    onJoinRoom: (roomId: string) => Promise<boolean>;
     onLeaveRoom: () => void;
-    onAddContact: (nodeId: string) => void;
+    onAddContact: (nodeId: string) => Promise<boolean>;
     onDirectCall: (nodeId: string) => void;
   } = $props();
 
@@ -60,8 +60,10 @@
   });
 
   let targetRoomInput = $state("");
+  let joiningRoom = $state(false);
   let showAddContactModal = $state(false);
   let newContactNodeId = $state("");
+  let addingContact = $state(false);
   let copyFeedback = $state(false);
   let isEditingNickname = $state(false);
   let nicknameDraft = $state("");
@@ -77,12 +79,12 @@
   let touchMoved = false;
 
   function handleContactTouchStart(e: TouchEvent, contact: Contact) {
+    handleContactTouchEnd();
     if (e.touches.length !== 1) return;
     touchMoved = false;
     const touch = e.touches[0];
     touchStartPos = { x: touch.clientX, y: touch.clientY };
 
-    if (touchTimer) clearTimeout(touchTimer);
     touchTimer = setTimeout(() => {
       touchTimer = null;
       if (!touchMoved) {
@@ -204,17 +206,29 @@
     await api.setDeafen(next);
   }
 
-  function handleJoinRoom() {
-    if (!targetRoomInput.trim()) return;
-    onJoinRoom(targetRoomInput.trim());
-    targetRoomInput = "";
+  async function handleJoinRoom() {
+    const roomId = targetRoomInput.trim();
+    if (!roomId || joiningRoom) return;
+    joiningRoom = true;
+    try {
+      if (await onJoinRoom(roomId)) targetRoomInput = "";
+    } finally {
+      joiningRoom = false;
+    }
   }
 
-  function handleAddContactSubmit() {
-    if (!newContactNodeId.trim()) return;
-    onAddContact(newContactNodeId.trim());
-    newContactNodeId = "";
-    showAddContactModal = false;
+  async function handleAddContactSubmit() {
+    const nodeId = newContactNodeId.trim();
+    if (!nodeId || addingContact) return;
+    addingContact = true;
+    try {
+      if (await onAddContact(nodeId)) {
+        newContactNodeId = "";
+        showAddContactModal = false;
+      }
+    } finally {
+      addingContact = false;
+    }
   }
 
   function startEditNickname() {
@@ -293,9 +307,10 @@
           class="sidebar-input"
           placeholder={t("sidebar.roomInputPlaceholder")}
           bind:value={targetRoomInput}
+          disabled={joiningRoom}
           onkeydown={(e) => e.key === "Enter" && handleJoinRoom()}
         />
-        <button class="sidebar-action-btn" onclick={handleJoinRoom}>{t("sidebar.join")}</button>
+        <button class="sidebar-action-btn" onclick={handleJoinRoom} disabled={joiningRoom}>{t("sidebar.join")}</button>
       </div>
     {/if}
   </div>
@@ -455,11 +470,13 @@
           class="modal-input"
           placeholder={t("sidebar.addContactPlaceholder")}
           bind:value={newContactNodeId}
+          disabled={addingContact}
+          onkeydown={(e) => e.key === "Enter" && handleAddContactSubmit()}
         />
       </div>
       <div class="modal-footer">
         <button class="btn-cancel" onclick={() => (showAddContactModal = false)}>{t("common.cancel")}</button>
-        <button class="btn-primary" onclick={handleAddContactSubmit}>{t("sidebar.addContactSubmit")}</button>
+        <button class="btn-primary" onclick={handleAddContactSubmit} disabled={addingContact}>{t("sidebar.addContactSubmit")}</button>
       </div>
     </div>
   </div>

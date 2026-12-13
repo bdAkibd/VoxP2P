@@ -188,12 +188,12 @@
   let touchMoved = false;
 
   function handleMessageTouchStart(e: TouchEvent, msg: Message) {
+    handleMessageTouchEnd();
     if (e.touches.length !== 1) return;
     touchMoved = false;
     const touch = e.touches[0];
     touchStartPos = { x: touch.clientX, y: touch.clientY };
 
-    if (touchTimer) clearTimeout(touchTimer);
     touchTimer = setTimeout(() => {
       touchTimer = null;
       if (!touchMoved) {

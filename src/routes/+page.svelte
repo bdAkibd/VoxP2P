@@ -40,6 +40,13 @@
   let isMobile = $state<boolean>(false);
   let isDrawerOpen = $state<boolean>(false);
   let permissionWarning = $state<string | null>(null);
+  type ActionErrorKey =
+    | "notifications.addContactFailed"
+    | "notifications.joinRoomFailed"
+    | "notifications.startCallFailed"
+    | "notifications.acceptCallFailed"
+    | "notifications.leaveCallFailed";
+  let actionError = $state<{ key: ActionErrorKey; detail: string } | null>(null);
   let mobileTab = $state<"chats" | "call" | "contacts" | "settings">("chats");
   let settingsInitialTab = $state<"account" | "audio" | "network" | "theme" | "sync" | "language" | "guide">("audio");
 
@@ -58,34 +65,34 @@
     }
   });
 
-  // Swipe gesture detection
-  let touchStartX = 0;
-  let touchStartY = 0;
+  function reportActionError(key: ActionErrorKey, error: unknown) {
+    console.error(key, error);
+    const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+    actionError = { key, detail: detail.trim() };
+  }
+
+  let swipeStart: Touch | null = null;
 
   function handleTouchStart(e: TouchEvent) {
-    if (e.touches.length === 1) {
-      touchStartX = e.touches[0].clientX;
-      touchStartY = e.touches[0].clientY;
-    }
+    swipeStart = isMobile && e.touches.length === 1 && (window.visualViewport?.scale ?? 1) <= 1
+      ? e.touches[0]
+      : null;
   }
 
   function handleTouchEnd(e: TouchEvent) {
-    if (e.changedTouches.length === 1 && isMobile) {
-      const touchEndX = e.changedTouches[0].clientX;
-      const touchEndY = e.changedTouches[0].clientY;
-      const deltaX = touchEndX - touchStartX;
-      const deltaY = touchEndY - touchStartY;
+    const start = swipeStart;
+    swipeStart = null;
+    if (!start || !isMobile || e.touches.length || e.changedTouches.length !== 1) return;
+    if ((window.visualViewport?.scale ?? 1) > 1) return;
+    const end = e.changedTouches[0];
+    if (end.identifier !== start.identifier) return;
+    const deltaX = end.clientX - start.clientX;
+    const deltaY = end.clientY - start.clientY;
 
-      // Horizontal swipe between mobile tabs
-      if (Math.abs(deltaX) > 60 && Math.abs(deltaY) < 60) {
-        const tabs: Array<"chats" | "call" | "contacts" | "settings"> = ["chats", "call", "contacts", "settings"];
-        const currentIndex = tabs.indexOf(mobileTab);
-        if (deltaX < 0 && currentIndex < tabs.length - 1) {
-          mobileTab = tabs[currentIndex + 1];
-        } else if (deltaX > 0 && currentIndex > 0) {
-          mobileTab = tabs[currentIndex - 1];
-        }
-      }
+    if (Math.abs(deltaX) > 60 && Math.abs(deltaY) < 60) {
+      const tabs = ["chats", "call", "contacts", "settings"] as const;
+      const nextTab = tabs[tabs.indexOf(mobileTab) + (deltaX < 0 ? 1 : -1)];
+      if (nextTab) mobileTab = nextTab;
     }
   }
 
@@ -378,12 +385,15 @@
     try {
       const state = await api.joinRoom(ring.room_ticket, ring.caller_id);
       if (outgoingCall === call) {
+        if (actionError?.key === "notifications.acceptCallFailed") actionError = null;
         outgoingCall = null;
         showRoom(state, ring.caller_id);
       }
     } catch (err) {
-      if (outgoingCall === call) incomingCall = ring;
-      console.error("Failed to resolve crossed call:", err);
+      if (outgoingCall === call) {
+        incomingCall = ring;
+        reportActionError("notifications.acceptCallFailed", err);
+      }
     } finally {
       call.resolving = false;
     }
@@ -400,10 +410,11 @@
       }
       outgoingCall = null;
       const state = await api.joinRoom(ring.room_ticket, ring.caller_id);
+      if (actionError?.key === "notifications.acceptCallFailed") actionError = null;
       showRoom(state, ring.caller_id);
     } catch (err) {
       incomingCall ??= ring;
-      console.error("Failed to accept direct call:", err);
+      reportActionError("notifications.acceptCallFailed", err);
     }
   }
 
@@ -411,14 +422,17 @@
     incomingCall = null;
   }
 
-  async function handleJoinRoom(roomId: string) {
-    if (!await checkMicPermissionOrAlert()) return;
+  async function handleJoinRoom(roomId: string): Promise<boolean> {
     try {
+      if (!await checkMicPermissionOrAlert()) return false;
       const state = await api.joinRoom(roomId);
+      if (actionError?.key === "notifications.joinRoomFailed") actionError = null;
       outgoingCall = null;
       showRoom(state);
+      return true;
     } catch (err) {
-      console.error("Failed to join room:", err);
+      reportActionError("notifications.joinRoomFailed", err);
+      return false;
     }
   }
 
@@ -426,12 +440,13 @@
     outgoingCall = null;
     try {
       await api.leaveRoom();
+      if (actionError?.key === "notifications.leaveCallFailed") actionError = null;
       roomState = null;
       if (isMobile && mobileTab === "call") {
         mobileTab = "chats";
       }
     } catch (err) {
-      console.error("Failed to leave room:", err);
+      reportActionError("notifications.leaveCallFailed", err);
     }
   }
 
@@ -458,11 +473,12 @@
 
       const state = await api.startDirectCall(contactNodeId);
       if (outgoingCall !== call) return;
+      if (actionError?.key === "notifications.startCallFailed") actionError = null;
       call.roomId = state.room_id;
       showRoom(state, contactNodeId);
       await resolveCrossedCall(call);
     } catch (err) {
-      console.error("Failed to start direct call:", err);
+      if (outgoingCall === call) reportActionError("notifications.startCallFailed", err);
     } finally {
       if (outgoingCall === call && call.roomId === null) {
         outgoingCall = null;
@@ -471,12 +487,15 @@
     }
   }
 
-  async function handleAddContact(nodeId: string) {
+  async function handleAddContact(nodeId: string): Promise<boolean> {
     try {
       await api.addContact(nodeId);
+      if (actionError?.key === "notifications.addContactFailed") actionError = null;
       await loadContacts();
+      return true;
     } catch (err) {
-      console.error("Failed to add contact:", err);
+      reportActionError("notifications.addContactFailed", err);
+      return false;
     }
   }
 
@@ -500,6 +519,7 @@
 <svelte:window
   ontouchstart={handleTouchStart}
   ontouchend={handleTouchEnd}
+  ontouchcancel={() => (swipeStart = null)}
 />
 
 <main class="app-layout" class:mobile-mode={isMobile}>
@@ -664,14 +684,8 @@
               onLoadOlder={loadOlderMessages}
               onSendMessage={handleSendMessage}
               onThemeApplied={handleThemeApplied}
-              onJoinRoom={(rid) => {
-                handleJoinRoom(rid);
-                mobileTab = "call";
-              }}
-              onDirectCall={(nid) => {
-                handleDirectCall(nid);
-                mobileTab = "call";
-              }}
+              onJoinRoom={handleJoinRoom}
+              onDirectCall={handleDirectCall}
             />
           </div>
         </div>
@@ -721,16 +735,10 @@
               bind:isMuted
               bind:isDeafened
               onOpenSettings={() => openSettings("audio")}
-              onJoinRoom={(roomId) => {
-                handleJoinRoom(roomId);
-                mobileTab = "call";
-              }}
+              onJoinRoom={handleJoinRoom}
               onLeaveRoom={handleLeaveRoom}
               onAddContact={handleAddContact}
-              onDirectCall={(nid) => {
-                handleDirectCall(nid);
-                mobileTab = "call";
-              }}
+              onDirectCall={handleDirectCall}
             />
           </div>
         </div>
@@ -919,18 +927,10 @@
                   isDrawerOpen = false;
                   openSettings("audio");
                 }}
-                onJoinRoom={(roomId) => {
-                  isDrawerOpen = false;
-                  handleJoinRoom(roomId);
-                  mobileTab = "call";
-                }}
+                onJoinRoom={handleJoinRoom}
                 onLeaveRoom={handleLeaveRoom}
                 onAddContact={handleAddContact}
-                onDirectCall={(nid) => {
-                  isDrawerOpen = false;
-                  handleDirectCall(nid);
-                  mobileTab = "call";
-                }}
+                onDirectCall={handleDirectCall}
               />
             </div>
           </div>
@@ -1003,9 +1003,66 @@
       </div>
     </div>
   {/if}
+  <div class="action-toast" class:visible={actionError !== null}>
+    <div role="alert">
+      {#if actionError}
+        <strong>{t(actionError.key)}</strong>
+        {#if actionError.detail}
+          <div class="action-toast-detail">{actionError.detail}</div>
+        {/if}
+      {/if}
+    </div>
+    {#if actionError}
+      <button onclick={() => (actionError = null)} aria-label={t("common.dismiss")}>×</button>
+    {/if}
+  </div>
 </main>
 
 <style>
+  .action-toast {
+    position: fixed;
+    z-index: 10001;
+    inset-inline-end: max(1rem, env(safe-area-inset-right));
+    inset-block-end: 1rem;
+    max-inline-size: min(24rem, calc(100% - 2rem));
+    display: flex;
+    align-items: flex-start;
+    gap: 0.75rem;
+    overflow-wrap: anywhere;
+  }
+
+  .action-toast.visible {
+    padding: 0.75rem;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-inline-start: 3px solid var(--danger-color);
+    border-radius: 0.5rem;
+    box-shadow: 0 0.25rem 1rem #0005;
+  }
+
+  .mobile-mode .action-toast {
+    inset-block-end: calc(60px + env(safe-area-inset-bottom) + 1rem);
+  }
+
+  .action-toast-detail {
+    margin-block-start: 0.25rem;
+    max-block-size: 30dvh;
+    overflow: auto;
+  }
+
+  .action-toast button {
+    flex-shrink: 0;
+    min-width: 2rem;
+    min-height: 2rem;
+    border: 0;
+    border-radius: 0.25rem;
+    background: var(--bg-tertiary);
+    color: inherit;
+    font-size: 1.125rem;
+    cursor: pointer;
+  }
+
   .dm-request-notice {
     position: fixed;
     inset-inline-end: 1rem;
@@ -1049,7 +1106,7 @@
     -webkit-font-smoothing: antialiased;
     user-select: none;
     -webkit-user-select: none;
-    touch-action: pan-y;
+    touch-action: pan-y pinch-zoom;
     -webkit-tap-highlight-color: transparent;
     word-break: break-word;
   }

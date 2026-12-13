@@ -397,6 +397,11 @@ export const ja: TranslationSchema = {
     scanQr: "QR コードをスキャン",
   },
   notifications: {
+    addContactFailed: "連絡先を追加できませんでした",
+    joinRoomFailed: "ルームに参加できませんでした",
+    startCallFailed: "通話を開始できませんでした",
+    acceptCallFailed: "着信に応答できませんでした",
+    leaveCallFailed: "通話から退出できませんでした",
     incomingCallTitle: "1対1 着信通話",
     fromCaller: "発信者: {name}",
     directCallBadge: "ダイレクト暗号化 P2P 音声",

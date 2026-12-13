@@ -293,6 +293,11 @@ export interface TranslationSchema {
     scanQr: string;
   };
   notifications: {
+    addContactFailed: string;
+    joinRoomFailed: string;
+    startCallFailed: string;
+    acceptCallFailed: string;
+    leaveCallFailed: string;
     incomingCallTitle: string;
     fromCaller: string;
     directCallBadge: string;

@@ -397,6 +397,11 @@ export const uk: TranslationSchema = {
     scanQr: "Сканувати QR",
   },
   notifications: {
+    addContactFailed: "Не вдалося додати контакт",
+    joinRoomFailed: "Не вдалося приєднатися до кімнати",
+    startCallFailed: "Не вдалося розпочати дзвінок",
+    acceptCallFailed: "Не вдалося прийняти дзвінок",
+    leaveCallFailed: "Не вдалося вийти з дзвінка",
     incomingCallTitle: "Вхідний дзвінок 1-на-1",
     fromCaller: "Від: {name}",
     directCallBadge: "Прямий зашифрований P2P-голос",

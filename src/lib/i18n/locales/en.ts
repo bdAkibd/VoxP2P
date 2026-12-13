@@ -397,6 +397,11 @@ export const en: TranslationSchema = {
     scanQr: "Scan QR Code",
   },
   notifications: {
+    addContactFailed: "Could not add the contact",
+    joinRoomFailed: "Could not join the room",
+    startCallFailed: "Could not start the call",
+    acceptCallFailed: "Could not accept the call",
+    leaveCallFailed: "Could not leave the call",
     incomingCallTitle: "Incoming 1-on-1 Call",
     fromCaller: "From: {name}",
     directCallBadge: "Direct Encrypted P2P Voice",

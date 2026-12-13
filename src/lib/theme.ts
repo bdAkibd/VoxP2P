@@ -197,12 +197,34 @@ export function importThemeFromJson(jsonStr: string): ThemeConfig | null {
   }
 }
 
+const themeDetectionCache = new Map<string, ThemeConfig | null>();
+const maxThemeCacheEntries = 128;
+const maxCachedThemeTextLength = 16_384;
+
 /**
  * Checks if a message body contains a shared VoxP2P ThemeConfig JSON payload.
  */
 export function detectThemeInText(text: string): ThemeConfig | null {
-  if (!text) return null;
+  if (!text.includes("{")) return null;
+  if (text.length > maxCachedThemeTextLength) return parseThemeInText(text);
 
+  const cached = themeDetectionCache.get(text);
+  if (cached !== undefined) {
+    themeDetectionCache.delete(text);
+    themeDetectionCache.set(text, cached);
+    return cached;
+  }
+
+  const theme = parseThemeInText(text);
+  if (themeDetectionCache.size >= maxThemeCacheEntries) {
+    const oldest = themeDetectionCache.keys().next();
+    if (!oldest.done) themeDetectionCache.delete(oldest.value);
+  }
+  themeDetectionCache.set(text, theme);
+  return theme;
+}
+
+function parseThemeInText(text: string): ThemeConfig | null {
   // Check code blocks or bare JSON containing _voxp2p_theme or theme keys
   const codeBlockMatch = text.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
   if (codeBlockMatch && codeBlockMatch[1]) {
