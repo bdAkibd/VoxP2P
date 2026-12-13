@@ -406,6 +406,8 @@ export const en: TranslationSchema = {
     micPermissionDesc: "Microphone access was denied. Voice calls and room participation require microphone permission in device system settings.",
     cameraPermissionTitle: "Camera Access Required",
     cameraPermissionDesc: "Camera access was denied. Scanning pairing QR codes requires camera permission in device system settings.",
+    qrScannerUnavailable: "QR scanning is unavailable here. Paste the pairing ticket manually.",
+    qrCameraFailed: "Could not start the camera. Paste the pairing ticket manually.",
     cropperTitle: "✂️ Edit Avatar",
     cropperHint: "Drag to pan • Mouse wheel to zoom",
     cropperZoom: "Zoom",

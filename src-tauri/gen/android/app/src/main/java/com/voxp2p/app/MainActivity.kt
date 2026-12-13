@@ -79,9 +79,9 @@ class MainActivity : TauriActivity() {
         super.onDestroy()
     }
 
-    fun startCallService(title: String?, text: String?) {
+    fun startCallService(title: String?, text: String?, language: String?) {
         runOnUiThread {
-            if (!isFinishing && !isDestroyed && CallService.startService(this, title, text)) {
+            if (!isFinishing && !isDestroyed && CallService.startService(this, title, text, language)) {
                 requestCallNotificationPermission()
             }
         }

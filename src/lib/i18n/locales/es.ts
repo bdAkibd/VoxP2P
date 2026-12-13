@@ -406,6 +406,8 @@ export const es: TranslationSchema = {
     micPermissionDesc: "El acceso al micrófono fue denegado. Para participar en llamadas y salas de voz, otorga el permiso de micrófono en la configuración del dispositivo.",
     cameraPermissionTitle: "Acceso a la cámara requerido",
     cameraPermissionDesc: "El acceso a la cámara fue denegado. Para escanear códigos QR de emparejamiento, otorga el permiso de cámara en la configuración del dispositivo.",
+    qrScannerUnavailable: "El escaneo de códigos QR no está disponible aquí. Pega el ticket de vinculación manualmente.",
+    qrCameraFailed: "No se pudo iniciar la cámara. Pega el ticket de vinculación manualmente.",
     cropperTitle: "✂️ Editar avatar",
     cropperHint: "Arrastra para mover • Rueda del ratón para hacer zoom",
     cropperZoom: "Zoom",

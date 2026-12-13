@@ -406,6 +406,8 @@ export const ja: TranslationSchema = {
     micPermissionDesc: "マイクへのアクセスが拒否されました。音声通話やルーム参加を行うには、端末のシステム設定でマイクを許可してください。",
     cameraPermissionTitle: "カメラへのアクセス権限が必要です",
     cameraPermissionDesc: "カメラへのアクセスが拒否されました。ペアリング QR コードをスキャンするには、端末のシステム設定でカメラを許可してください。",
+    qrScannerUnavailable: "この環境ではQRコードを読み取れません。ペアリングチケットを手動で貼り付けてください。",
+    qrCameraFailed: "カメラを起動できませんでした。ペアリングチケットを手動で貼り付けてください。",
     cropperTitle: "✂️ アバター画像の編集",
     cropperHint: "ドラッグで移動 • マウスホイールで拡大縮小",
     cropperZoom: "ズーム",

@@ -15,6 +15,7 @@ use crate::network::room::{RoomGossipMessage, RoomManager, RoomState};
 use crate::storage::db::Database;
 use crate::storage::models::{Contact, DmOperation, Message};
 use crate::storage::settings::{parse_device_name, AppSetting};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 #[tauri::command]
 pub async fn get_my_profile(node_manager: State<'_, NodeManager>) -> Result<UserProfile, String> {
@@ -247,8 +248,13 @@ pub async fn request_android_camera_permission() -> Result<bool, String> {
 pub fn set_mute(
     muted: bool,
     audio_manager: State<'_, Arc<AudioManager>>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
     audio_manager.set_mute(muted);
+    #[cfg(desktop)]
+    crate::refresh_tray_labels(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
     Ok(())
 }
 
@@ -367,6 +373,7 @@ pub async fn start_direct_call(
     recipient_node_id: String,
     room_manager: State<'_, RoomManager>,
     ft_manager: State<'_, Arc<FileTransferManager>>,
+    language: State<'_, crate::native_language::NativeLanguage>,
 ) -> Result<RoomState, String> {
     let recipient = parse_node_id(&recipient_node_id)?;
     let recipient_node_id = recipient.to_string();
@@ -378,7 +385,7 @@ pub async fn start_direct_call(
         return Err(error);
     }
 
-    crate::network::mobile_service::set_foreground_call_service(true, None, None);
+    crate::network::mobile_service::set_foreground_call_service(true, None, None, language.current().as_deref());
 
     Ok(state)
 }
@@ -388,13 +395,14 @@ pub async fn join_room(
     room_id: String,
     host_id: Option<String>,
     room_manager: State<'_, RoomManager>,
+    language: State<'_, crate::native_language::NativeLanguage>,
 ) -> Result<RoomState, String> {
     let session = room_manager
         .create_or_join_room(&room_id, host_id.as_deref())
         .await?;
     let st = session.state.read().await;
 
-    crate::network::mobile_service::set_foreground_call_service(true, None, None);
+    crate::network::mobile_service::set_foreground_call_service(true, None, None, language.current().as_deref());
 
     Ok(st.clone())
 }
@@ -452,12 +460,9 @@ pub async fn attach_file_bytes(
     ft_manager: State<'_, Arc<FileTransferManager>>,
     room_manager: State<'_, RoomManager>,
 ) -> Result<AttachFileResponse, String> {
-    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
-        return Err("Attachment upload requires a binary payload".to_string());
-    };
-    let (meta, data) = decode_attachment_upload(body)?;
+    let (meta, data) = decode_attachment_request(request.body())?;
     let resp = ft_manager
-        .attach_file_bytes(&meta.filename, bytes::Bytes::copy_from_slice(data), meta.chat_id.clone(), meta.text)
+        .attach_file_bytes(&meta.filename, data, meta.chat_id.clone(), meta.text)
         .await?;
     maybe_broadcast_room_attachment(&room_manager, &meta.chat_id, &resp).await;
     Ok(resp)
@@ -470,12 +475,38 @@ struct AttachmentUpload {
     text: Option<String>,
 }
 
+const MAX_ATTACHMENT_METADATA_BYTES: usize = 64 * 1024;
+const MAX_ENCODED_ATTACHMENT_BYTES: usize =
+    (4 + MAX_ATTACHMENT_METADATA_BYTES + MAX_INLINE_ATTACHMENT_BYTES).div_ceil(3) * 4;
+
+fn decode_attachment_request(
+    payload: &tauri::ipc::InvokeBody,
+) -> Result<(AttachmentUpload, bytes::Bytes), String> {
+    match payload {
+        tauri::ipc::InvokeBody::Raw(body) => {
+            let (metadata, data) = decode_attachment_upload(body)?;
+            Ok((metadata, bytes::Bytes::copy_from_slice(data)))
+        }
+        tauri::ipc::InvokeBody::Json(body) => {
+            let encoded = body.get("base64").and_then(serde_json::Value::as_str)
+                .ok_or("Attachment upload requires binary data or a base64 string")?;
+            if encoded.len() > MAX_ENCODED_ATTACHMENT_BYTES {
+                return Err("Encoded attachment exceeds the upload limit".to_string());
+            }
+            let decoded = STANDARD.decode(encoded)
+                .map_err(|_| "Invalid base64 attachment upload".to_string())?;
+            let (metadata, data) = decode_attachment_upload(&decoded)?;
+            let offset = decoded.len() - data.len();
+            Ok((metadata, bytes::Bytes::from(decoded).slice(offset..)))
+        }
+    }
+}
+
 fn decode_attachment_upload(body: &[u8]) -> Result<(AttachmentUpload, &[u8]), String> {
-    const MAX_METADATA_BYTES: usize = 64 * 1024;
     let (length, rest) = body.split_first_chunk::<4>()
         .ok_or_else(|| "Missing attachment metadata length".to_string())?;
     let length = u32::from_le_bytes(*length) as usize;
-    if length > MAX_METADATA_BYTES {
+    if length > MAX_ATTACHMENT_METADATA_BYTES {
         return Err("Attachment metadata exceeds the size limit".to_string());
     }
     let (metadata, data) = rest.split_at_checked(length)
@@ -499,6 +530,13 @@ fn binary_attachment_upload_keeps_utf8_metadata_and_raw_bytes() {
     assert_eq!(meta.text.as_deref(), Some("Текст"));
     assert_eq!(data, [0, 0x80, 0xff]);
     assert!(decode_attachment_upload(&body[..5]).is_err());
+    let encoded = tauri::ipc::InvokeBody::Json(serde_json::json!({ "base64": STANDARD.encode(&body) }));
+    let (meta, data) = decode_attachment_request(&encoded).unwrap();
+    assert_eq!(meta.filename, "файл.png");
+    assert_eq!(meta.text.as_deref(), Some("Текст"));
+    assert_eq!(data.as_ref(), [0, 0x80, 0xff]);
+    let malformed = tauri::ipc::InvokeBody::Json(serde_json::json!({ "base64": "%" }));
+    assert!(decode_attachment_request(&malformed).is_err());
 }
 
 #[tauri::command]
@@ -730,6 +768,8 @@ pub async fn set_app_setting(
     value: String,
     db: State<'_, Database>,
     audio_manager: State<'_, Arc<AudioManager>>,
+    language: State<'_, crate::native_language::NativeLanguage>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
     let setting = AppSetting::parse(&key, &value)?;
     match setting {
@@ -742,10 +782,17 @@ pub async fn set_app_setting(
         _ => {}
     }
     db.background().set_setting(&key, &value).await.map_err(|e| e.to_string())?;
+    #[cfg(not(desktop))]
+    let _ = app;
 
     match setting {
         AppSetting::RnNoise(enabled) => audio_manager.set_rnnoise(enabled),
         AppSetting::VadThreshold(threshold) => audio_manager.set_vad_threshold(threshold),
+        AppSetting::Language(code) => {
+            language.set(code);
+            #[cfg(desktop)]
+            crate::refresh_tray_labels(&app);
+        }
         _ => {}
     }
 
@@ -850,13 +897,16 @@ pub async fn import_from_sync_qr(
 pub async fn start_call_foreground_service(
     title: Option<String>,
     text: Option<String>,
+    language: State<'_, crate::native_language::NativeLanguage>,
 ) -> Result<(), String> {
-    crate::network::mobile_service::set_foreground_call_service(true, title.as_deref(), text.as_deref());
+    crate::network::mobile_service::set_foreground_call_service(
+        true, title.as_deref(), text.as_deref(), language.current().as_deref(),
+    );
     Ok(())
 }
 
 #[tauri::command]
 pub async fn stop_call_foreground_service() -> Result<(), String> {
-    crate::network::mobile_service::set_foreground_call_service(false, None, None);
+    crate::network::mobile_service::set_foreground_call_service(false, None, None, None);
     Ok(())
 }

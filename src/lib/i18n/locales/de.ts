@@ -406,6 +406,8 @@ export const de: TranslationSchema = {
     micPermissionDesc: "Der Zugriff auf das Mikrofon wurde verweigert. Für Sprachanrufe muss die Mikrofonberechtigung in den Geräteeinstellungen erteilt werden.",
     cameraPermissionTitle: "Kamerazugriff erforderlich",
     cameraPermissionDesc: "Der Zugriff auf die Kamera wurde verweigert. Zum Scannen von Kopplungs-QR-Codes muss die Kameraberechtigung erteilt werden.",
+    qrScannerUnavailable: "QR-Codes können hier nicht gescannt werden. Füge das Kopplungsticket manuell ein.",
+    qrCameraFailed: "Die Kamera konnte nicht gestartet werden. Füge das Kopplungsticket manuell ein.",
     cropperTitle: "✂️ Avatar bearbeiten",
     cropperHint: "Ziehen zum Verschieben • Mausrad zum Zoomen",
     cropperZoom: "Zoom",

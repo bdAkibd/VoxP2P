@@ -2670,7 +2670,7 @@ impl RoomManager {
             return;
         }
         if inner.current_room.is_some() {
-            crate::network::mobile_service::set_foreground_call_service(false, None, None);
+            crate::network::mobile_service::set_foreground_call_service(false, None, None, None);
         }
         self.close_room_audio_connections().await;
         if let Some(audio) = &inner.audio_manager {

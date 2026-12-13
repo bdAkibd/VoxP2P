@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="call_notification_text">Appel vocal en cours</string>
+    <string name="call_notification_channel">Appels en cours</string>
+    <string name="call_notification_channel_description">Affiche l’état d’un appel vocal en cours</string>
+</resources>

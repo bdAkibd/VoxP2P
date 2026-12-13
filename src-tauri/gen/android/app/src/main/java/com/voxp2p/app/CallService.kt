@@ -10,12 +10,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import java.util.Locale
 
 class CallService : Service() {
     companion object {
@@ -26,7 +28,7 @@ class CallService : Service() {
         const val NOTIFICATION_ID = 4040
 
         @JvmStatic
-        fun startService(context: Context, title: String?, text: String?): Boolean {
+        fun startService(context: Context, title: String?, text: String?, language: String?): Boolean {
             try {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED
@@ -38,6 +40,7 @@ class CallService : Service() {
                     action = ACTION_START
                     putExtra("title", title)
                     putExtra("text", text)
+                    putExtra("language", language)
                 }
                 context.startForegroundService(intent)
                 return true
@@ -80,10 +83,16 @@ class CallService : Service() {
         }
 
         try {
-            createNotificationChannel()
+            val language = intent.getStringExtra("language")
+            val localeContext = if (language == null) this else {
+                val config = Configuration(resources.configuration)
+                config.setLocale(Locale.forLanguageTag(language))
+                createConfigurationContext(config)
+            }
+            createNotificationChannel(localeContext)
             val notification = buildNotification(
-                intent.getStringExtra("title") ?: getString(R.string.call_notification_title),
-                intent.getStringExtra("text") ?: getString(R.string.call_notification_text)
+                intent.getStringExtra("title") ?: localeContext.getString(R.string.call_notification_title),
+                intent.getStringExtra("text") ?: localeContext.getString(R.string.call_notification_text)
             )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
@@ -132,14 +141,14 @@ class CallService : Service() {
         wakeLock = null
     }
 
-    private fun createNotificationChannel() {
+    private fun createNotificationChannel(localeContext: Context) {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            getString(R.string.call_notification_channel),
+            localeContext.getString(R.string.call_notification_channel),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = getString(R.string.call_notification_channel_description)
+            description = localeContext.getString(R.string.call_notification_channel_description)
             setShowBadge(false)
         }
         manager?.createNotificationChannel(channel)

@@ -454,11 +454,12 @@
     if (isAndroid) {
       try {
         if (!await api.requestCameraPermission()) {
-          qrImportError = "Доступ к камере отклонен. Разрешите доступ к камере в системных настройках устройства для сканирования QR-кода.";
+          qrImportError = t("notifications.cameraPermissionDesc");
           return;
         }
       } catch (error) {
-        qrImportError = String(error);
+        console.warn("Could not request the Android camera permission:", error);
+        qrImportError = t("notifications.qrCameraFailed");
         return;
       }
     }
@@ -472,7 +473,7 @@
             perm = await requestPermissions();
           }
           if (perm !== "granted") {
-            qrImportError = "Доступ к камере отклонен. Разрешите доступ к камере в системных настройках устройства для сканирования QR-кода.";
+            qrImportError = t("notifications.cameraPermissionDesc");
             return;
           }
         } catch (permErr) {
@@ -510,8 +511,7 @@
     // Graceful Web/HTML5 camera stream fallback
     const BarcodeDetectorClass = (window as any).BarcodeDetector;
     if (typeof BarcodeDetectorClass !== "function") {
-      qrImportError =
-        "Сканирование QR-кода через камеру не поддерживается в этом браузере/WebView (отсутствует BarcodeDetector). Пожалуйста, вставьте sync-тикет вручную ниже.";
+      qrImportError = t("notifications.qrScannerUnavailable");
       return;
     }
 
@@ -519,8 +519,7 @@
       try {
         const supported: string[] = await BarcodeDetectorClass.getSupportedFormats();
         if (Array.isArray(supported) && !supported.includes("qr_code")) {
-          qrImportError =
-            "Встроенный BarcodeDetector не поддерживает формат QR-кодов. Пожалуйста, вставьте sync-тикет вручную ниже.";
+          qrImportError = t("notifications.qrScannerUnavailable");
           return;
         }
       } catch {
@@ -545,16 +544,17 @@
             startVideoQrDetector();
           } catch (playErr: any) {
             stopCamera();
-            qrImportError =
-              "Не удалось запустить видеопоток камеры: " + (playErr?.message || playErr);
+            console.warn("Could not play the camera stream:", playErr);
+            qrImportError = t("notifications.qrCameraFailed");
           }
         }, 50);
       } else {
-        qrImportError = "Camera not supported on this platform. Please paste the sync ticket manually below.";
+        qrImportError = t("notifications.qrScannerUnavailable");
       }
     } catch (camErr: any) {
       stopCamera();
-      qrImportError = "Unable to access camera: " + (camErr?.message || camErr) + ". Please paste ticket manually.";
+      console.warn("Could not open the camera:", camErr);
+      qrImportError = t("notifications.qrCameraFailed");
     }
   }
 
@@ -575,8 +575,7 @@
     const BarcodeDetectorClass = (window as any).BarcodeDetector;
     if (typeof BarcodeDetectorClass !== "function") {
       stopCamera();
-      qrImportError =
-        "Сканирование QR-кода через камеру не поддерживается (отсутствует BarcodeDetector). Пожалуйста, вставьте sync-тикет вручную ниже.";
+      qrImportError = t("notifications.qrScannerUnavailable");
       return;
     }
 
@@ -585,8 +584,8 @@
       detector = new BarcodeDetectorClass({ formats: ["qr_code"] });
     } catch (err: any) {
       stopCamera();
-      qrImportError =
-        "Не удалось инициализировать BarcodeDetector: " + (err?.message || err);
+      console.warn("Could not initialize the QR detector:", err);
+      qrImportError = t("notifications.qrScannerUnavailable");
       return;
     }
 

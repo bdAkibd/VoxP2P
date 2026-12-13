@@ -96,9 +96,8 @@
           const paths = event.payload.paths;
           if (paths && paths.length > 0) {
             for (const filePath of paths) {
-              const filename = filePath.split(/[/\\]/).pop() || filePath;
               try {
-                await api.attachFile(filePath, activeChatId, `Shared file: ${filename}`);
+                await api.attachFile(filePath, activeChatId);
               } catch (err: any) {
                 console.error("Failed to upload dropped file via native drag-drop:", err);
                 sendError = typeof err === "string" ? err : err?.message || String(err);
@@ -445,6 +444,12 @@
     }
   }
 
+  function attachmentMessageLabel(msg: Message): string {
+    return msg.attachment_name
+      ? t("chat.sharedFile", { name: msg.attachment_name })
+      : t("chat.attachmentFallback");
+  }
+
   function isImageAttachment(name?: string | null): boolean {
     if (!name) return false;
     const ext = name.toLowerCase();
@@ -480,7 +485,7 @@
       sendError = null;
       let resp;
       if (filePath && filePath.trim().length > 0) {
-        resp = await api.attachFile(filePath, activeChatId, `Shared file: ${file.name}`);
+        resp = await api.attachFile(filePath, activeChatId);
       } else {
         if (file.size > 64 * 1024 * 1024) {
           throw new Error("Attachment exceeds the 64 MiB limit for binary uploads");
@@ -489,8 +494,7 @@
         resp = await api.attachFileBytes(
           file.name,
           new Uint8Array(buf),
-          activeChatId,
-          `Shared file: ${file.name}`
+          activeChatId
         );
       }
       if (resp?.attachment_hash && isImageAttachment(resp.attachment_name)) {
@@ -742,7 +746,7 @@
                   <div class="image-preview-card">
                     <img
                       src={attachmentPreviews[msg.attachment_hash]}
-                      alt={msg.attachment_name || "Attachment"}
+                      alt={msg.attachment_name || t("chat.attachmentFallback")}
                       onerror={(e) => {
                         (e.target as HTMLElement).style.display = "none";
                       }}
@@ -753,7 +757,9 @@
                 <div class="file-card">
                   <div class="file-icon">📄</div>
                   <div class="file-info">
-                    <span class="file-name">{msg.attachment_name || t("chat.attachmentFallback")}</span>
+                    <span class="file-name">{msg.content
+                      ? msg.attachment_name || t("chat.attachmentFallback")
+                      : attachmentMessageLabel(msg)}</span>
                     <span class="file-hash">{msg.attachment_hash.slice(0, 16)}...</span>
                   </div>
 
@@ -849,7 +855,7 @@
 
       <div class="forward-message-preview">
         <span class="preview-label">{t("chat.forwardMessageLabel")}</span>
-        <p class="preview-text">{forwardingMessage.content || forwardingMessage.attachment_name || "Attachment"}</p>
+        <p class="preview-text">{forwardingMessage.content || attachmentMessageLabel(forwardingMessage)}</p>
       </div>
 
       {#if forwardFeedback}

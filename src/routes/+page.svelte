@@ -980,16 +980,16 @@
   <!-- Incoming 1-on-1 Call Overlay Modal -->
   {#if incomingCall}
     {@const callerContact = contacts.find((c) => c.node_id === incomingCall?.caller_id)}
-    <div class="incoming-call-overlay" role="dialog" aria-modal="true" tabindex="-1">
+    <div class="incoming-call-overlay" role="dialog" aria-modal="true" aria-labelledby="incoming-call-title" tabindex="-1">
       <div class="incoming-call-card">
         <div class="call-pulse-animation">
           <Avatar
             hash={callerContact?.avatar_path}
-            nickname={callerContact?.nickname || incomingCall?.caller_id || "Peer"}
+            nickname={callerContact?.nickname || incomingCall.caller_id}
             size={68}
           />
         </div>
-        <h3 class="incoming-title">{t("notifications.incomingCallTitle")}</h3>
+        <h3 id="incoming-call-title" class="incoming-title">{t("notifications.incomingCallTitle")}</h3>
         <p class="caller-name">{t("notifications.fromCaller", { name: getContactName(incomingCall.caller_id) })}</p>
         <span class="call-badge">{t("notifications.directCallBadge")}</span>
         <div class="incoming-call-actions">

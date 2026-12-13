@@ -302,6 +302,8 @@ export interface TranslationSchema {
     micPermissionDesc: string;
     cameraPermissionTitle: string;
     cameraPermissionDesc: string;
+    qrScannerUnavailable: string;
+    qrCameraFailed: string;
     cropperTitle: string;
     cropperHint: string;
     cropperZoom: string;

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="call_notification_text">音声通話中</string>
+    <string name="call_notification_channel">通話中</string>
+    <string name="call_notification_channel_description">進行中の音声通話の状態を表示します</string>
+</resources>

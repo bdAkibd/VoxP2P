@@ -113,25 +113,16 @@ class I18nManager {
       const localLang = localStorage.getItem("voxp2p_lang");
       if (localLang && this.isValidLocale(localLang)) {
         targetLocale = localLang;
-        this.applyLocale(targetLocale);
-        this.isInitialized = true;
-        return targetLocale;
-      }
-
-      // 3. System locale (navigator.language)
-      const navLang = navigator.language.slice(0, 2).toLowerCase();
-      if (this.isValidLocale(navLang)) {
-        targetLocale = navLang;
-        this.applyLocale(targetLocale);
-        this.isInitialized = true;
-        return targetLocale;
+      } else {
+        const navLang = navigator.language.slice(0, 2).toLowerCase();
+        if (this.isValidLocale(navLang)) targetLocale = navLang;
       }
     }
 
-    // 4. Fallback: en
-    this.applyLocale("en");
+    // Share the first resolved language with native menus and notifications.
+    this.setLocale(targetLocale);
     this.isInitialized = true;
-    return "en";
+    return targetLocale;
   }
 
   setLocale(lang: SupportedLocale) {

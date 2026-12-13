@@ -136,7 +136,7 @@ fn call_activity_bool_method(method_name: &str) -> bool {
 }
 
 #[cfg(target_os = "android")]
-pub fn set_foreground_call_service(active: bool, title: Option<&str>, text: Option<&str>) {
+pub fn set_foreground_call_service(active: bool, title: Option<&str>, text: Option<&str>, language: Option<&str>) {
     use jni::objects::{JObject, JValue};
 
     tracing::debug!(active, "Updating the Android call foreground service");
@@ -150,11 +150,13 @@ pub fn set_foreground_call_service(active: bool, title: Option<&str>, text: Opti
                 .map(JObject::from).unwrap_or_else(|| JObject::null());
             let text = text.map(|value| env.new_string(value)).transpose()?
                 .map(JObject::from).unwrap_or_else(|| JObject::null());
+            let language = language.map(|value| env.new_string(value)).transpose()?
+                .map(JObject::from).unwrap_or_else(|| JObject::null());
             env.call_method(
                 activity,
                 "startCallService",
-                "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[JValue::Object(&title), JValue::Object(&text)],
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&title), JValue::Object(&text), JValue::Object(&language)],
             )?;
             Ok(())
         })();
@@ -169,7 +171,7 @@ pub fn set_foreground_call_service(active: bool, title: Option<&str>, text: Opti
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn set_foreground_call_service(_active: bool, _title: Option<&str>, _text: Option<&str>) {
+pub fn set_foreground_call_service(_active: bool, _title: Option<&str>, _text: Option<&str>, _language: Option<&str>) {
     // No-op on desktop platforms
 }
 

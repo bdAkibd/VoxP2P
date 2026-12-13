@@ -162,7 +162,7 @@ export const api = {
 
   async attachFileBytes(
     filename: string,
-    bytes: Uint8Array,
+    bytes: Uint8Array<ArrayBuffer>,
     chatId?: string | null,
     text?: string | null
   ): Promise<AttachFileResponse> {
@@ -171,10 +171,28 @@ export const api = {
       chat_id: chatId ?? null,
       text: text ?? null,
     }));
-    const payload = new Uint8Array(4 + metadata.length + bytes.length);
-    new DataView(payload.buffer).setUint32(0, metadata.length, true);
-    payload.set(metadata, 4);
-    payload.set(bytes, 4 + metadata.length);
+    const header = new Uint8Array(4);
+    new DataView(header.buffer).setUint32(0, metadata.length, true);
+    if (typeof navigator !== "undefined" && /android/i.test(navigator.userAgent)) {
+      // Android's IPC bridge accepts JSON, so send the same binary envelope as base64.
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === "string") {
+            resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+          } else {
+            reject(new Error("Could not encode the attachment"));
+          }
+        };
+        reader.onerror = () => reject(reader.error ?? new Error("Could not encode the attachment"));
+        reader.readAsDataURL(new Blob([header, metadata, bytes]));
+      });
+      return await invoke<AttachFileResponse>("attach_file_bytes", { base64 });
+    }
+    const payload = new Uint8Array(header.length + metadata.length + bytes.length);
+    payload.set(header);
+    payload.set(metadata, header.length);
+    payload.set(bytes, header.length + metadata.length);
     return await invoke<AttachFileResponse>("attach_file_bytes", payload);
   },
 

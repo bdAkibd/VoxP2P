@@ -1,5 +1,6 @@
 pub mod audio;
 mod diagnostics;
+mod native_language;
 pub mod ipc;
 pub mod network;
 pub mod storage;
@@ -8,25 +9,50 @@ pub mod storage;
 const TRAY_ID: &str = "main-tray";
 
 #[cfg(desktop)]
+struct TrayMenu {
+    open: tauri::menu::MenuItem<tauri::Wry>,
+    mute: tauri::menu::MenuItem<tauri::Wry>,
+    disconnect: tauri::menu::MenuItem<tauri::Wry>,
+    quit: tauri::menu::MenuItem<tauri::Wry>,
+}
+
+#[cfg(desktop)]
+fn refresh_tray_labels(app: &tauri::AppHandle) {
+    let Some(menu) = app.try_state::<TrayMenu>() else { return };
+    let language = app.state::<NativeLanguage>().current();
+    let labels = native_language::tray_labels(language.as_deref());
+    let muted = app.state::<Arc<AudioManager>>().is_muted();
+    let mute = if muted { labels.unmute } else { labels.mute };
+    for (item, label) in [
+        (&menu.open, labels.open), (&menu.mute, mute),
+        (&menu.disconnect, labels.disconnect), (&menu.quit, labels.quit),
+    ] {
+        if let Err(error) = item.set_text(label) {
+            tracing::warn!(%error, "Could not update a tray menu label");
+        }
+    }
+}
+
+#[cfg(desktop)]
 fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton};
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::Manager;
     use tauri::Emitter;
 
-    let open_item = MenuItem::with_id(app, "open", "Open VoxP2P", true, None::<&str>)?;
+    let language = app.state::<NativeLanguage>().current();
+    let labels = native_language::tray_labels(language.as_deref());
+    let open_item = MenuItem::with_id(app, "open", labels.open, true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let mute_item = MenuItem::with_id(app, "toggle_mute", "Toggle Mute", true, None::<&str>)?;
-    let disconnect_item = MenuItem::with_id(app, "disconnect_call", "Disconnect Call", true, None::<&str>)?;
+    let mute_item = MenuItem::with_id(app, "toggle_mute", labels.mute, true, None::<&str>)?;
+    let disconnect_item = MenuItem::with_id(app, "disconnect_call", labels.disconnect, true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
         &[&open_item, &sep1, &mute_item, &disconnect_item, &sep2, &quit_item],
     )?;
-
-    let mute_item_clone = mute_item.clone();
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -45,11 +71,7 @@ fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
                         let is_muted = audio_manager.is_muted();
                         let next_mute = !is_muted;
                         audio_manager.set_mute(next_mute);
-                        let _ = mute_item_clone.set_text(if next_mute {
-                            "Unmute Microphone"
-                        } else {
-                            "Mute Microphone"
-                        });
+                        refresh_tray_labels(app);
                         let _ = app.emit("audio://mute-toggled", next_mute);
                     }
                 }
@@ -83,6 +105,7 @@ fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
     }
 
     builder.build(app)?;
+    app.manage(TrayMenu { open: open_item, mute: mute_item, disconnect: disconnect_item, quit: quit_item });
 
     Ok(())
 }
@@ -90,6 +113,7 @@ fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
 use std::sync::Arc;
 use tauri::Manager;
 use audio::AudioManager;
+use native_language::NativeLanguage;
 use ipc::commands::{
     add_contact,
     attach_file,
@@ -378,12 +402,14 @@ fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
     ft_manager.set_local_node_id_sync(&initial_node_id);
     audio_manager.set_local_node_id(&initial_node_id);
 
+    let native_language = NativeLanguage::default();
     // Load saved settings before starting network/audio pipelines.
     if let Ok(settings) = db.get_all_settings() {
         for (key, value) in settings {
             match AppSetting::parse(&key, &value) {
                 Ok(AppSetting::RnNoise(enabled)) => audio_manager.set_rnnoise(enabled),
                 Ok(AppSetting::VadThreshold(threshold)) => audio_manager.set_vad_threshold(threshold),
+                Ok(AppSetting::Language(code)) => native_language.set(code),
                 Ok(AppSetting::InputDevice(Some(name))) => {
                     if let Err(error) = audio_manager.set_input_device(Some(name)) {
                         tracing::warn!("Failed to apply saved input device: {error}");
@@ -457,6 +483,7 @@ fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
     );
 
     app.manage(db);
+    app.manage(native_language);
     app.manage(node_manager);
     app.manage(room_manager);
     app.manage(audio_manager);

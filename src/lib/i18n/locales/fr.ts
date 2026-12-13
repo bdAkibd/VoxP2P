@@ -406,6 +406,8 @@ export const fr: TranslationSchema = {
     micPermissionDesc: "L'accès au microphone a été refusé. Pour participer aux appels vocaux, veuillez autoriser l'accès au micro dans les paramètres système de l'appareil.",
     cameraPermissionTitle: "Accès à la caméra requis",
     cameraPermissionDesc: "L'accès à la caméra a été refusé. Pour scanner les codes QR d'appairage, veuillez autoriser l'accès à la caméra dans les paramètres système.",
+    qrScannerUnavailable: "Le scan de codes QR est indisponible ici. Collez le ticket d’association manuellement.",
+    qrCameraFailed: "Impossible de démarrer la caméra. Collez le ticket d’association manuellement.",
     cropperTitle: "✂️ Modifier l'avatar",
     cropperHint: "Glisser pour déplacer • Molette de la souris pour zoomer",
     cropperZoom: "Zoom",

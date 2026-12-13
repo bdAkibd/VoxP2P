@@ -2133,7 +2133,7 @@ mod tests {
         *ft.blobs_store.write().await = Some(blobs_store.as_ref().clone());
 
         let res = ft
-            .attach_file(&test_file.to_string_lossy(), Some("chat_123".to_string()), Some("Here is the file".to_string()))
+            .attach_file(&test_file.to_string_lossy(), Some("chat_123".to_string()), None)
             .await
             .unwrap();
 
@@ -2145,7 +2145,9 @@ mod tests {
         // Verify stored in DB
         let msgs = db.get_messages_for_chat("chat_123", 10).unwrap();
         assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].content.is_empty());
         assert_eq!(msgs[0].attachment_hash, Some(res.attachment_hash.clone()));
+        assert_eq!(msgs[0].attachment_name.as_deref(), Some("test_note.txt"));
 
         // Cleanup
         tokio::fs::remove_dir_all(&temp_dir).await.ok();
@@ -2614,7 +2616,7 @@ mod tests {
                 "subdir/photo.png",
                 png_bytes.clone(),
                 Some("chat_1".to_string()),
-                Some("Shared photo".to_string()),
+                Some("Shared file: photo.png".to_string()),
             )
             .await
             .unwrap();
@@ -2622,6 +2624,8 @@ mod tests {
         assert_eq!(resp.attachment_name, "photo.png");
         assert_eq!(resp.attachment_size, png_bytes.len() as u64);
         assert_eq!(resp.mime_type, "image/png");
+        let message = db.get_message(&resp.id).unwrap().unwrap();
+        assert_eq!(message.content, "Shared file: photo.png");
 
         let preview = ft
             .get_attachment_preview(&resp.attachment_hash, Some(&resp.attachment_name))
