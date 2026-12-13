@@ -27,8 +27,6 @@ pub type AudioLevelsCallback = Arc<dyn Fn(&HashMap<String, f32>) + Send + Sync>;
 pub struct AudioDevicesResponse {
     pub input_devices: Vec<AudioDeviceInfo>,
     pub output_devices: Vec<AudioDeviceInfo>,
-    pub input: Vec<AudioDeviceInfo>,
-    pub output: Vec<AudioDeviceInfo>,
 }
 
 /// Central audio manager coordinating microphone capture, per-peer mixing,
@@ -358,11 +356,10 @@ impl AudioManager {
         let changed = cap.config.read().map_err(|error| error.to_string())?.device_id.as_deref() != name;
         if self.is_running.load(Ordering::Acquire) && self.wants_capture()
             && (changed || !cap.is_running())
+            && let Err(error) = cap.start(name)
         {
-            if let Err(error) = cap.start(name) {
-                let _ = cap.recover_stream(false);
-                return Err(error);
-            }
+            let _ = cap.recover_stream(false);
+            return Err(error);
         }
         cap.config.write().map_err(|error| error.to_string())?.device_id = name.map(str::to_owned);
         Ok(())
@@ -376,11 +373,10 @@ impl AudioManager {
         let changed = play.config.read().map_err(|error| error.to_string())?.device_id.as_deref() != name;
         if self.is_running.load(Ordering::Acquire) && self.wants_playback()
             && (changed || !play.is_running())
+            && let Err(error) = play.start(name)
         {
-            if let Err(error) = play.start(name) {
-                let _ = play.recover_stream(false);
-                return Err(error);
-            }
+            let _ = play.recover_stream(false);
+            return Err(error);
         }
         play.config.write().map_err(|error| error.to_string())?.device_id = name.map(str::to_owned);
         Ok(())
@@ -495,14 +491,9 @@ impl AudioManager {
     }
 
     pub fn list_devices(&self) -> AudioDevicesResponse {
-        let input_devices = list_input_devices();
-        let output_devices = list_output_devices();
-
         AudioDevicesResponse {
-            input: input_devices.clone(),
-            output: output_devices.clone(),
-            input_devices,
-            output_devices,
+            input_devices: list_input_devices(),
+            output_devices: list_output_devices(),
         }
     }
 
@@ -572,8 +563,20 @@ mod tests {
         let db = Database::new_in_memory().unwrap();
         let mgr = AudioManager::with_callback(db, None);
         let devices = mgr.list_devices();
-        assert!(!devices.input.is_empty());
-        assert!(!devices.output.is_empty());
+        assert!(!devices.input_devices.is_empty());
+        assert!(!devices.output_devices.is_empty());
+    }
+
+    #[test]
+    fn audio_device_response_contains_only_canonical_fields() {
+        let response = AudioDevicesResponse {
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({ "input_devices": [], "output_devices": [] }),
+        );
     }
 
     #[test]

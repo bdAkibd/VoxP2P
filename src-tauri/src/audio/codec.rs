@@ -164,9 +164,9 @@ mod tests {
 
         // Generate a 440 Hz test tone
         let mut pcm_in = [0.0f32; OPUS_FRAME_SAMPLES];
-        for i in 0..OPUS_FRAME_SAMPLES {
+        for (i, sample) in pcm_in.iter_mut().enumerate() {
             let t = i as f32 / OPUS_SAMPLE_RATE as f32;
-            pcm_in[i] = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
+            *sample = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
         }
 
         let encoded = encoder.encode(&pcm_in).expect("Encoding should succeed");

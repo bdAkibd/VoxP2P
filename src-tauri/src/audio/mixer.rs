@@ -5,19 +5,12 @@ use std::time::{Duration, Instant};
 
 use ringbuf::traits::*;
 use ringbuf::HeapRb;
-use serde::{Deserialize, Serialize};
 
 use super::codec::{AudioDecoder, OPUS_FRAME_SAMPLES, OPUS_FRAME_SIZE_MS};
 use crate::network::room::AudioPacket;
 
 pub const LOOPBACK_BUFFER_CAPACITY: usize = OPUS_FRAME_SAMPLES * 10; // 9600 samples (200ms)
 pub const MAX_MIXER_PEERS: usize = 32;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeerVolumeLevel {
-    pub node_id: String,
-    pub volume_level: f32, // RMS level in [0.0, 1.0]
-}
 
 /// Helper to store f32 in AtomicU32
 fn f32_to_atomic(val: f32) -> u32 {
@@ -266,10 +259,10 @@ impl AudioMixer {
 
     pub fn set_mic_test(&self, enabled: bool) {
         self.is_mic_test_enabled.store(enabled, Ordering::Release);
-        if !enabled {
-            if let Ok(mut cons) = self.loopback_consumer.lock() {
-                cons.clear();
-            }
+        if !enabled
+            && let Ok(mut cons) = self.loopback_consumer.lock()
+        {
+            cons.clear();
         }
     }
 
@@ -282,11 +275,11 @@ impl AudioMixer {
             return;
         }
         if let Ok(mut prod) = self.loopback_producer.lock() {
-            if prod.vacant_len() < samples.len() {
-                if let Ok(mut cons) = self.loopback_consumer.lock() {
-                    let overflow = samples.len().saturating_sub(prod.vacant_len());
-                    let _ = cons.skip(overflow);
-                }
+            if prod.vacant_len() < samples.len()
+                && let Ok(mut cons) = self.loopback_consumer.lock()
+            {
+                let overflow = samples.len().saturating_sub(prod.vacant_len());
+                let _ = cons.skip(overflow);
             }
             let _ = prod.push_slice(samples);
         }

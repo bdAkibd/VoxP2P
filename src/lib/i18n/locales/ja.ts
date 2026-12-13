@@ -201,7 +201,6 @@ export const ja: TranslationSchema = {
     borderRadius: "角丸の半径",
     // Sync & QR
     confirmQrImport: "このQRコードのアカウントでローカルプロフィールを置き換え、チャット履歴を統合しますか？ VoxP2PのノードIDが変わります。",
-    confirmHistoryImport: "このチケットから連絡先とチャット履歴をインポートしますか？",
     dmPrivacyTitle: "ダイレクトメッセージ",
     dmContactsOnly: "承認済みの連絡先からのみ受信",
     dmContactsOnlyDesc: "オフにすると、未承認のユーザーは連絡先リクエストを送信できます。",
@@ -222,10 +221,6 @@ export const ja: TranslationSchema = {
     pasteTicket: "Ticket を貼り付け",
     importSync: "データをインポート",
     syncSuccess: "同期完了: {contacts} 件の連絡先、{messages} 件のメッセージを移行しました。",
-    legacySyncTitle: "互換 Blob Sync",
-    legacySyncDesc: "標準の iroh-blobs チケット文字列を使用した手動エクスポート。",
-    generateLegacyTicket: "標準 Ticket を生成",
-    importLegacyTicket: "標準 Ticket をインポート",
     // Language
     languageTitle: "🌐 インターフェース言語",
     languageDesc: "使用する言語を選択してください。変更は即座に反映され、アプリ再起動後も保持されます。",

@@ -38,8 +38,6 @@ const APP_COMMANDS: &[&str] = &[
     "set_rnnoise",
     "save_theme",
     "get_saved_themes",
-    "sync_devices",
-    "import_sync_ticket",
     "start_device_sync_host",
     "stop_device_sync_host",
     "import_from_sync_qr",

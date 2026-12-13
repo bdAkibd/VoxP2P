@@ -35,10 +35,10 @@ pub fn parse_mdns_endpoint_addr(
         }
     }
 
-    if let Some(relay) = relay_url {
-        if let Ok(url) = RelayUrl::from_str(relay) {
-            transport_addrs.push(TransportAddr::Relay(url));
-        }
+    if let Some(relay) = relay_url
+        && let Ok(url) = RelayUrl::from_str(relay)
+    {
+        transport_addrs.push(TransportAddr::Relay(url));
     }
 
     if transport_addrs.is_empty() {
@@ -109,13 +109,15 @@ pub fn build_mdns_service_info(
     Ok(Some(info))
 }
 
+type PublishedAddresses = (Vec<SocketAddr>, Option<String>);
+
 /// LAN mDNS address lookup service backed by `mdns-sd` that publishes this node's
 /// `NodeId` and local `SocketAddr`s and feeds discovered peers into `MemoryLookup`.
 #[derive(Clone)]
 pub struct MdnsAddressLookup {
     local_node_id: PublicKey,
     daemon: ServiceDaemon,
-    last_published: Arc<Mutex<Option<(Vec<SocketAddr>, Option<String>)>>>,
+    last_published: Arc<Mutex<Option<PublishedAddresses>>>,
     browse_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -166,10 +168,10 @@ impl MdnsAddressLookup {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.browse_task.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        if let Ok(mut guard) = self.browse_task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
         }
         let _ = self.daemon.shutdown();
     }
@@ -185,10 +187,10 @@ impl AddressLookup for MdnsAddressLookup {
 
         {
             let mut guard = self.last_published.lock().unwrap();
-            if let Some((prev_addrs, prev_relay)) = guard.as_ref() {
-                if prev_addrs == &addrs && prev_relay == &relay_key {
-                    return;
-                }
+            if let Some((prev_addrs, prev_relay)) = guard.as_ref()
+                && prev_addrs == &addrs && prev_relay == &relay_key
+            {
+                return;
             }
             *guard = Some((addrs.clone(), relay_key));
         }

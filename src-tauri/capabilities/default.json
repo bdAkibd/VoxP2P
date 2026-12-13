@@ -45,8 +45,6 @@
     "allow-set-rnnoise",
     "allow-save-theme",
     "allow-get-saved-themes",
-    "allow-sync-devices",
-    "allow-import-sync-ticket",
     "allow-start-device-sync-host",
     "allow-stop-device-sync-host",
     "allow-import-from-sync-qr",

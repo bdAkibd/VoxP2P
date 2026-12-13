@@ -33,7 +33,6 @@ pub(crate) const MAX_ATTACHMENT_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_INLINE_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
-const ENCRYPTED_SYNC_TICKET_PREFIX: &str = "voxp2p-sync:";
 
 async fn pin_blob(store: &Store, category: &str, hash: Hash) -> Result<(), String> {
     store.tags().set(format!("{category}/{}", hash.to_hex()), HashAndFormat::raw(hash))
@@ -50,7 +49,7 @@ pub fn sanitize_avatar_hash(avatar_hash: &str) -> String {
     let clean = avatar_hash.replace('\\', "/");
     clean
         .split('/')
-        .last()
+        .next_back()
         .unwrap_or(avatar_hash)
         .trim_end_matches(".png")
         .to_string()
@@ -89,29 +88,6 @@ pub struct AttachFileResponse {
 pub struct DownloadAttachmentResult {
     pub saved_path: String,
     pub data_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceSyncTicket {
-    pub ticket: String,
-    pub blob_hash: String,
-    pub contacts_count: usize,
-    pub messages_count: usize,
-    pub exported_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceSyncPackage {
-    pub source_node_id: String,
-    pub contacts: Vec<crate::storage::models::Contact>,
-    pub messages: Vec<crate::storage::models::Message>,
-    pub exported_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImportSyncResult {
-    pub contacts_imported: usize,
-    pub messages_imported: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,18 +278,17 @@ pub async fn download_avatar_blob(
 
     // If file already exists locally, ensure it is in blobs_store and DB is updated
     if avatar_file.exists() {
-        if let Ok(bytes) = tokio::fs::read(&avatar_file).await {
-            if let Some(store) = blobs_store.read().await.clone()
-                && let Ok(tag) = store.add_bytes(bytes).temp_tag().await
-            {
-                let _ = pin_blob(&store, "avatars", tag.hash()).await;
-            }
+        if let Ok(bytes) = tokio::fs::read(&avatar_file).await
+            && let Some(store) = blobs_store.read().await.clone()
+            && let Ok(tag) = store.add_bytes(bytes).temp_tag().await
+        {
+            let _ = pin_blob(&store, "avatars", tag.hash()).await;
         }
         let _ = db.background().handle_profile_handshake(&peer_id, "", Some(&hash_part)).await;
         if let Some(ref app) = *app_handle.read().await {
             use tauri::Emitter;
-            let _ = app.emit("contacts://updated", ());
-            let _ = app.emit("avatar://downloaded", &hash_part);
+            let _ = app.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
+            let _ = app.emit(crate::ipc::events::EVENT_AVATAR_DOWNLOADED, &hash_part);
         }
         return;
     }
@@ -338,8 +313,8 @@ pub async fn download_avatar_blob(
                             let _ = db.background().handle_profile_handshake(&peer_id, "", Some(&hash_part)).await;
                             if let Some(ref app) = *app_handle.read().await {
                                 use tauri::Emitter;
-                                let _ = app.emit("contacts://updated", ());
-                                let _ = app.emit("avatar://downloaded", &hash_part);
+                                let _ = app.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
+                                let _ = app.emit(crate::ipc::events::EVENT_AVATAR_DOWNLOADED, &hash_part);
                             }
                             return;
                         }
@@ -471,7 +446,7 @@ impl DirectMessageHandler {
                 && let Some(app) = &*self.app_handle.read().await
             {
                 use tauri::Emitter;
-                let _ = app.emit("dm-contact-requests://updated", ());
+                let _ = app.emit(crate::ipc::events::EVENT_DM_CONTACT_REQUESTS_UPDATED, ());
             }
             return None;
         }
@@ -528,13 +503,13 @@ impl DirectMessageHandler {
                 nickname,
                 avatar_hash,
             } => {
-                if let Some(ref claimed) = node_id {
-                    if !claimed.is_empty() && claimed != peer_id {
-                        tracing::debug!(
-                            "Ignoring ProfileHandshake with mismatched node_id: claimed={claimed}, remote_id={peer_id}"
-                        );
-                        return None;
-                    }
+                if let Some(ref claimed) = node_id
+                    && !claimed.is_empty() && claimed != peer_id
+                {
+                    tracing::debug!(
+                        "Ignoring ProfileHandshake with mismatched node_id: claimed={claimed}, remote_id={peer_id}"
+                    );
+                    return None;
                 }
 
                 // Peer is active: reset backoff and trigger instant outbox flush
@@ -578,7 +553,7 @@ impl DirectMessageHandler {
                 }
                 if let Some(ref app) = *self.app_handle.read().await {
                     use tauri::Emitter;
-                    let _ = app.emit("contacts://updated", ());
+                    let _ = app.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
                 }
                 reply
             }
@@ -657,7 +632,8 @@ impl DirectMessageHandler {
                 message_id,
                 new_content,
             } => {
-                if let Some(msg) = self.db.background().get_message(&message_id).await.ok()? {
+                {
+                    let msg = self.db.background().get_message(&message_id).await.ok()??;
                     if msg.sender_id == peer_id && msg.chat_id == peer_id {
                         if !self.db.background().edit_authored_message(&message_id, peer_id, peer_id, &new_content).await.ok()? {
                             return None;
@@ -679,8 +655,6 @@ impl DirectMessageHandler {
                         );
                         return None;
                     }
-                } else {
-                    return None;
                 }
                 Some(DmPayload::DeliveryAck { message_id })
             }
@@ -743,52 +717,49 @@ impl ProtocolHandler for DirectMessageHandler {
             };
             let streams = Arc::new(tokio::sync::Semaphore::new(MAX_DM_STREAMS_PER_CONNECTION));
 
-            loop {
-                match tokio::time::timeout(DM_CONNECTION_IDLE_TIMEOUT, connection.accept_bi()).await {
-                    Ok(Ok((mut send, mut recv))) => {
-                        let Ok(slot) = streams.clone().try_acquire_owned() else { continue };
-                        let allowed = {
-                            let mut window = handler.limits.streams.lock().await;
-                            if window.started_at.elapsed() >= Duration::from_secs(1) {
-                                window.started_at = Instant::now();
-                                window.counts.clear();
-                            }
-                            if window.counts.len() >= 1024 && !window.counts.contains_key(&peer_id) {
-                                false
-                            } else {
-                                let count = window.counts.entry(peer_id.clone()).or_default();
-                                *count = count.saturating_add(1);
-                                *count <= MAX_DM_STREAMS_PER_PEER_PER_SECOND
-                            }
-                        };
-                        if !allowed { continue; }
-                        let h = handler.clone();
-                        let pid = peer_id.clone();
-                        let task = async move {
-                            let _slot = slot;
-                            let _ = tokio::time::timeout(DM_STREAM_TIMEOUT, async {
-                                match read_framed_payload(&mut recv).await {
-                                    Ok(payload) => {
-                                        if let Some(reply) = h.handle_incoming_payload(&pid, payload).await {
-                                            if let Err(e) = write_framed_payload(&mut send, &reply).await {
-                                                tracing::warn!("Failed to write reply to {pid}: {e}");
-                                            }
-                                        } else {
-                                            let _ = send.finish();
-                                        }
-                                    }
-                                    Err(e) => tracing::warn!("Failed to read framed payload from {pid}: {e}"),
-                                }
-                            }).await;
-                        };
-
-                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                            rt.spawn(task);
-                        } else {
-                            tauri::async_runtime::spawn(task);
-                        }
+            while let Ok(Ok((mut send, mut recv))) =
+                tokio::time::timeout(DM_CONNECTION_IDLE_TIMEOUT, connection.accept_bi()).await
+            {
+                let Ok(slot) = streams.clone().try_acquire_owned() else { continue };
+                let allowed = {
+                    let mut window = handler.limits.streams.lock().await;
+                    if window.started_at.elapsed() >= Duration::from_secs(1) {
+                        window.started_at = Instant::now();
+                        window.counts.clear();
                     }
-                    _ => break,
+                    if window.counts.len() >= 1024 && !window.counts.contains_key(&peer_id) {
+                        false
+                    } else {
+                        let count = window.counts.entry(peer_id.clone()).or_default();
+                        *count = count.saturating_add(1);
+                        *count <= MAX_DM_STREAMS_PER_PEER_PER_SECOND
+                    }
+                };
+                if !allowed { continue; }
+                let h = handler.clone();
+                let pid = peer_id.clone();
+                let task = async move {
+                    let _slot = slot;
+                    let _ = tokio::time::timeout(DM_STREAM_TIMEOUT, async {
+                        match read_framed_payload(&mut recv).await {
+                            Ok(payload) => {
+                                if let Some(reply) = h.handle_incoming_payload(&pid, payload).await {
+                                    if let Err(e) = write_framed_payload(&mut send, &reply).await {
+                                        tracing::warn!("Failed to write reply to {pid}: {e}");
+                                    }
+                                } else {
+                                    let _ = send.finish();
+                                }
+                            }
+                            Err(e) => tracing::warn!("Failed to read framed payload from {pid}: {e}"),
+                        }
+                    }).await;
+                };
+
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(task);
+                } else {
+                    tauri::async_runtime::spawn(task);
                 }
             }
             Ok(())
@@ -1090,8 +1061,8 @@ impl FileTransferManager {
             && let Some(app) = &*self.app_handle.read().await
         {
             use tauri::Emitter;
-            let _ = app.emit("dm-contact-requests://updated", ());
-            let _ = app.emit("contacts://updated", ());
+            let _ = app.emit(crate::ipc::events::EVENT_DM_CONTACT_REQUESTS_UPDATED, ());
+            let _ = app.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
         }
         // Insert into SQLite with delivered = 0
         self.db.background().insert_message(&msg).await.map_err(|e| e.to_string())?;
@@ -1218,7 +1189,7 @@ impl FileTransferManager {
                 }
                 if let Some(ref app) = *self.app_handle.read().await {
                     use tauri::Emitter;
-                    let _ = app.emit("contacts://updated", ());
+                    let _ = app.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
                 }
             }
         }
@@ -1591,12 +1562,11 @@ impl FileTransferManager {
         pin_blob(store, "attachments", hash).await?;
         drop(imported);
 
-        if let Err(error) = temp.persist_noclobber(target) {
-            if error.error.kind() != std::io::ErrorKind::AlreadyExists
-                || !Self::matches_saved_attachment(target, hash, size).await
-            {
-                return Err(format!("Cannot save attachment: {}", error.error));
-            }
+        if let Err(error) = temp.persist_noclobber(target)
+            && (error.error.kind() != std::io::ErrorKind::AlreadyExists
+                || !Self::matches_saved_attachment(target, hash, size).await)
+        {
+            return Err(format!("Cannot save attachment: {}", error.error));
         }
         Ok(size)
     }
@@ -1815,30 +1785,26 @@ impl FileTransferManager {
                 let self_clone = self.clone();
                 tauri::async_runtime::spawn(async move {
                     let addr = EndpointAddr::new(pk);
-                    if let Ok(conn_res) = tokio::time::timeout(Duration::from_secs(3), ep.connect(addr, DM_ALPN)).await {
-                        if let Ok(conn) = conn_res {
-                            if let Ok((mut send, mut recv)) = conn.open_bi().await {
-                                if write_framed_payload(&mut send, &p).await.is_ok() {
-                                    if let Ok(Ok(DmPayload::ProfileHandshake { node_id, nickname, avatar_hash })) =
-                                        tokio::time::timeout(Duration::from_millis(2000), read_framed_payload(&mut recv)).await
-                                    {
-                                        let remote_nid = conn.remote_id().to_string();
-                                        let claimed_ok = node_id
-                                            .as_deref()
-                                            .map(|c| c.is_empty() || c == remote_nid)
-                                            .unwrap_or(true);
-                                        if claimed_ok {
-                                            let _ = self_clone.db.background().handle_profile_handshake(&remote_nid, &nickname, avatar_hash.as_deref()).await;
-                                            if let Some(ref h) = avatar_hash {
-                                                self_clone.handle_avatar_handshake(&remote_nid, h).await;
-                                            }
-                                            if let Some(ref app) = *self_clone.app_handle.read().await {
-                                                use tauri::Emitter;
-                                                let _ = app.emit("contacts://updated", ());
-                                            }
-                                        }
-                                    }
-                                }
+                    if let Ok(conn_res) = tokio::time::timeout(Duration::from_secs(3), ep.connect(addr, DM_ALPN)).await
+                        && let Ok(conn) = conn_res
+                        && let Ok((mut send, mut recv)) = conn.open_bi().await
+                        && write_framed_payload(&mut send, &p).await.is_ok()
+                        && let Ok(Ok(DmPayload::ProfileHandshake { node_id, nickname, avatar_hash })) =
+                            tokio::time::timeout(Duration::from_millis(2000), read_framed_payload(&mut recv)).await
+                    {
+                        let remote_nid = conn.remote_id().to_string();
+                        let claimed_ok = node_id
+                            .as_deref()
+                            .map(|c| c.is_empty() || c == remote_nid)
+                            .unwrap_or(true);
+                        if claimed_ok {
+                            let _ = self_clone.db.background().handle_profile_handshake(&remote_nid, &nickname, avatar_hash.as_deref()).await;
+                            if let Some(ref h) = avatar_hash {
+                                self_clone.handle_avatar_handshake(&remote_nid, h).await;
+                            }
+                            if let Some(ref app) = *self_clone.app_handle.read().await {
+                                use tauri::Emitter;
+                                let _ = app.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
                             }
                         }
                     }
@@ -1878,118 +1844,6 @@ impl FileTransferManager {
         if let Some(ref cb) = self.progress_cb {
             cb(&progress);
         }
-    }
-
-    /// Exports contacts and chat history into an encrypted blob in iroh-blobs,
-    /// generating a pairing ticket so a mobile or second device can synchronize history.
-    pub async fn sync_devices(&self) -> Result<DeviceSyncTicket, String> {
-        let (contacts, messages) = self.db.run(|db| Ok((db.get_contacts()?, db.get_all_messages()?)))
-            .await.map_err(|e| e.to_string())?;
-        let local_id = self.local_node_id.read().await.clone();
-        let exported_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-
-        let package = DeviceSyncPackage {
-            source_node_id: local_id,
-            contacts: contacts.clone(),
-            messages: messages.clone(),
-            exported_at,
-        };
-
-        let json_bytes = serde_json::to_vec(&package).map_err(|e| e.to_string())?;
-        let key = iroh::SecretKey::generate().to_bytes();
-        let ciphertext = crate::network::device_sync::encrypt_sync_bundle(&key, &json_bytes)?;
-
-        let blobs_store = {
-            let guard = self.blobs_store.read().await;
-            guard
-                .clone()
-                .ok_or_else(|| "Blobs store not initialized".to_string())?
-        };
-
-        let tag = blobs_store
-            .add_bytes(ciphertext)
-            .temp_tag()
-            .await
-            .map_err(|e| format!("Failed to import sync blob into store: {e}"))?;
-        let hash = tag.hash();
-        let hash_str = hash.to_string();
-
-        let endpoint_opt = self.endpoint.read().await.clone();
-        let ticket_str = if let Some(endpoint) = endpoint_opt {
-            let addr = endpoint.addr();
-            let ticket = BlobTicket::new(addr, hash, BlobFormat::Raw);
-            ticket.to_string()
-        } else {
-            hash_str.clone()
-        };
-
-        Ok(DeviceSyncTicket {
-            ticket: format!("{ENCRYPTED_SYNC_TICKET_PREFIX}{}:{ticket_str}",
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)),
-            blob_hash: hash_str,
-            contacts_count: contacts.len(),
-            messages_count: messages.len(),
-            exported_at,
-        })
-    }
-
-    /// Imports contacts and chat messages from a pairing ticket or raw sync package JSON.
-    pub async fn import_sync_ticket(&self, ticket_str: &str) -> Result<ImportSyncResult, String> {
-        let package: DeviceSyncPackage = if ticket_str.trim().starts_with('{') {
-            serde_json::from_str(ticket_str).map_err(|e| format!("Invalid sync package JSON: {e}"))?
-        } else {
-            let (ticket_str, key) = if let Some(rest) = ticket_str.trim().strip_prefix(ENCRYPTED_SYNC_TICKET_PREFIX) {
-                let (encoded_key, ticket) = rest.split_once(':')
-                    .ok_or_else(|| "Invalid encrypted sync ticket".to_string())?;
-                let key: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(encoded_key).map_err(|_| "Invalid sync key encoding".to_string())?
-                    .try_into().map_err(|_| "Invalid sync key size".to_string())?;
-                (ticket, Some(key))
-            } else {
-                (ticket_str.trim(), None)
-            };
-            let ticket = BlobTicket::from_str(ticket_str)
-                .map_err(|e| format!("Invalid sync blob ticket: {e}"))?;
-
-            let endpoint = self
-                .endpoint
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| "Endpoint not initialized".to_string())?;
-
-            if let Some(ml) = self.memory_lookup.read().await.clone() {
-                ml.add_endpoint_info(ticket.addr().clone());
-            }
-
-            let conn = endpoint
-                .connect(ticket.addr().clone(), iroh_blobs::ALPN)
-                .await
-                .map_err(|e| format!("Failed to connect for sync import: {e}"))?;
-
-            let (bytes, _) = iroh_blobs::get::request::get_blob(conn, ticket.hash())
-                .bytes_and_stats()
-                .await
-                .map_err(|e| format!("Failed to download sync blob: {e}"))?;
-
-            let decoded = match key {
-                Some(key) => crate::network::device_sync::decrypt_sync_bundle(&key, &bytes)?,
-                None => bytes.to_vec(),
-            };
-            serde_json::from_slice(&decoded).map_err(|e| format!("Failed to deserialize sync package: {e}"))?
-        };
-
-        let (contacts_imported, messages_imported) = self.db.run(move |db| {
-            db.import_sync_data(None, &package.contacts, &package.messages, &[])
-        }).await.map_err(|error| error.to_string())?;
-
-        Ok(ImportSyncResult {
-            contacts_imported,
-            messages_imported,
-        })
     }
 
     pub fn stop(&self) {
@@ -2176,70 +2030,6 @@ mod tests {
         db.mark_message_delivered(&msg.id).unwrap();
         let remaining = db.get_undelivered_messages("recipient_offline_node").unwrap();
         assert_eq!(remaining.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_device_sync_export_and_import() {
-        let db = Database::new_in_memory().unwrap();
-        let temp_dir = std::env::temp_dir().join("voxp2p_test_sync");
-        let ft = FileTransferManager::new(db.clone(), temp_dir);
-        let blobs_store = MemStore::new();
-        *ft.blobs_store.write().await = Some(blobs_store.as_ref().clone());
-
-        // Insert contact and message
-        let contact = crate::storage::models::Contact {
-            node_id: "test_node_id_12345".to_string(),
-            nickname: "TestContact".to_string(),
-            avatar_path: None,
-            custom_volume: 1.0,
-            last_seen: 100,
-        };
-        db.insert_or_update_contact(&contact).unwrap();
-
-        let msg = Message {
-            id: "msg_sync_1".to_string(),
-            chat_id: "test_node_id_12345".to_string(),
-            sender_id: "local_node".to_string(),
-            content: "Sync test content".to_string(),
-            attachment_hash: None,
-            attachment_name: None,
-            timestamp: 200,
-            delivered: 1,
-            is_edited: 0,
-        };
-        db.insert_message(&msg).unwrap();
-
-        // 1. Export sync package ticket
-        let sync_ticket = ft.sync_devices().await.unwrap();
-        assert_eq!(sync_ticket.contacts_count, 1);
-        assert_eq!(sync_ticket.messages_count, 1);
-        assert!(!sync_ticket.ticket.is_empty());
-
-        // 2. Import into a fresh new second DB
-        let db2 = Database::new_in_memory().unwrap();
-        let temp_dir2 = std::env::temp_dir().join("voxp2p_test_sync2");
-        let ft2 = FileTransferManager::new(db2.clone(), temp_dir2);
-
-        let package = DeviceSyncPackage {
-            source_node_id: "local_node".to_string(),
-            contacts: vec![contact],
-            messages: vec![msg],
-            exported_at: 300,
-        };
-        let raw_json = serde_json::to_string(&package).unwrap();
-
-        let import_res = ft2.import_sync_ticket(&raw_json).await.unwrap();
-        assert_eq!(import_res.contacts_imported, 1);
-        assert_eq!(import_res.messages_imported, 1);
-
-        // Verify in db2
-        let imported_contacts = db2.get_contacts().unwrap();
-        assert_eq!(imported_contacts.len(), 1);
-        assert_eq!(imported_contacts[0].nickname, "TestContact");
-
-        let imported_msgs = db2.get_messages_for_chat("test_node_id_12345", 10).unwrap();
-        assert_eq!(imported_msgs.len(), 1);
-        assert_eq!(imported_msgs[0].content, "Sync test content");
     }
 
     #[tokio::test]

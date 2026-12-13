@@ -1,3 +1,4 @@
+import { EVENTS } from "./events";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -6,12 +7,11 @@ import type {
   RoomState,
   Message,
   AudioDevicesResponse,
+  ChatMessagePayload,
   TransferProgressPayload,
   HostChangedPayload,
   AttachFileResponse,
   DownloadAttachmentResult,
-  DeviceSyncTicket,
-  ImportSyncResult,
   DirectCallRingPayload,
   MessageDeliveredPayload,
   LocalInputLevelPayload,
@@ -269,14 +269,6 @@ export const api = {
     });
   },
 
-  async syncDevices(): Promise<DeviceSyncTicket> {
-    return await invoke<DeviceSyncTicket>("sync_devices");
-  },
-
-  async importSyncTicket(ticket: string, confirmed: boolean): Promise<ImportSyncResult> {
-    return await invoke<ImportSyncResult>("import_sync_ticket", { ticket, confirmed });
-  },
-
   async startDeviceSyncHost(): Promise<DeviceSyncTicketPayload> {
     return await invoke<DeviceSyncTicketPayload>("start_device_sync_host");
   },
@@ -298,7 +290,7 @@ export const api = {
   },
 
   onDmContactRequestsUpdated(callback: () => void): Promise<UnlistenFn> {
-    return listen("dm-contact-requests://updated", callback);
+    return listen(EVENTS.dmContactRequestsUpdated, callback);
   },
 
   async deleteContact(nodeId: string): Promise<void> {
@@ -379,104 +371,103 @@ export const api = {
 
   // Event Listeners
   onAudioLevels(callback: (levels: Record<string, number>) => void): Promise<UnlistenFn> {
-    return listen<Record<string, number>>("audio://levels", (event) => {
+    return listen<Record<string, number>>(EVENTS.audioLevels, (event) => {
       callback(event.payload);
     });
   },
 
   onHostChanged(callback: (payload: HostChangedPayload) => void): Promise<UnlistenFn> {
-    return listen<HostChangedPayload>("room://host-changed", (event) => {
+    return listen<HostChangedPayload>(EVENTS.hostChanged, (event) => {
       callback(event.payload);
     });
   },
 
   onPeersUpdated(callback: (payload: RoomState) => void): Promise<UnlistenFn> {
-    return listen<RoomState>("room://peers-updated", (event) => {
+    return listen<RoomState>(EVENTS.peersUpdated, (event) => {
       callback(event.payload);
     });
   },
 
   onChatMessage(callback: (msg: Message) => void): Promise<UnlistenFn> {
-    return listen<any>("voxp2p://chat-message", (event) => {
-      const msg = event.payload?.message || event.payload;
-      callback(msg);
+    return listen<ChatMessagePayload>(EVENTS.chatMessage, (event) => {
+      callback(event.payload.message);
     });
   },
 
   onNodeStatusChanged(callback: (status: NodeNetworkStatus) => void): Promise<UnlistenFn> {
-    return listen<NodeNetworkStatus>("node://status-changed", (event) => {
+    return listen<NodeNetworkStatus>(EVENTS.nodeStatusChanged, (event) => {
       callback(event.payload);
     });
   },
 
   onChatMessageDelivered(callback: (payload: MessageDeliveredPayload) => void): Promise<UnlistenFn> {
-    return listen<MessageDeliveredPayload>("chat://message-delivered", (event) => {
+    return listen<MessageDeliveredPayload>(EVENTS.chatMessageDelivered, (event) => {
       callback(event.payload);
     });
   },
 
   onIncomingCall(callback: (payload: DirectCallRingPayload) => void): Promise<UnlistenFn> {
-    return listen<DirectCallRingPayload>("call://incoming-ring", (event) => {
+    return listen<DirectCallRingPayload>(EVENTS.incomingCall, (event) => {
       callback(event.payload);
     });
   },
 
   onTransferProgress(callback: (payload: TransferProgressPayload) => void): Promise<UnlistenFn> {
-    return listen<TransferProgressPayload>("transfer://progress", (event) => {
+    return listen<TransferProgressPayload>(EVENTS.transferProgress, (event) => {
       callback(event.payload);
     });
   },
 
   onLocalInputLevel(callback: (payload: LocalInputLevelPayload) => void): Promise<UnlistenFn> {
-    return listen<LocalInputLevelPayload>("audio://local-input-level", (event) => {
+    return listen<LocalInputLevelPayload>(EVENTS.localInputLevel, (event) => {
       callback(event.payload);
     });
   },
 
   onSyncHostCompleted(callback: (payload: SyncHostCompletedPayload) => void): Promise<UnlistenFn> {
-    return listen<SyncHostCompletedPayload>("sync://host-completed", (event) => {
+    return listen<SyncHostCompletedPayload>(EVENTS.syncHostCompleted, (event) => {
       callback(event.payload);
     });
   },
 
   onSyncImportCompleted(callback: (payload: SyncImportCompletedPayload) => void): Promise<UnlistenFn> {
-    return listen<SyncImportCompletedPayload>("sync://import-completed", (event) => {
+    return listen<SyncImportCompletedPayload>(EVENTS.syncImportCompleted, (event) => {
       callback(event.payload);
     });
   },
 
   onProfileUpdated(callback: (p: UserProfile) => void): Promise<UnlistenFn> {
-    return listen<UserProfile>("profile://updated", (event) => {
+    return listen<UserProfile>(EVENTS.profileUpdated, (event) => {
       callback(event.payload);
     });
   },
 
   onContactsUpdated(callback: () => void): Promise<UnlistenFn> {
-    return listen("contacts://updated", () => {
+    return listen(EVENTS.contactsUpdated, () => {
       callback();
     });
   },
 
   onChatMessageEdited(callback: (payload: MessageEditedPayload) => void): Promise<UnlistenFn> {
-    return listen<MessageEditedPayload>("chat://message-edited", (event) => {
+    return listen<MessageEditedPayload>(EVENTS.chatMessageEdited, (event) => {
       callback(event.payload);
     });
   },
 
   onChatMessageDeleted(callback: (payload: MessageDeletedPayload) => void): Promise<UnlistenFn> {
-    return listen<MessageDeletedPayload>("chat://message-deleted", (event) => {
+    return listen<MessageDeletedPayload>(EVENTS.chatMessageDeleted, (event) => {
       callback(event.payload);
     });
   },
 
   onMuteToggled(callback: (isMuted: boolean) => void): Promise<UnlistenFn> {
-    return listen<boolean>("audio://mute-toggled", (event) => {
+    return listen<boolean>(EVENTS.muteToggled, (event) => {
       callback(event.payload);
     });
   },
 
   onRoomLeft(callback: () => void): Promise<UnlistenFn> {
-    return listen("room://left", () => {
+    return listen(EVENTS.roomLeft, () => {
       callback();
     });
   },

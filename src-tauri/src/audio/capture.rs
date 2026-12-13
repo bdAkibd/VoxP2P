@@ -28,10 +28,9 @@ fn denoise_frame(
 ) -> ([f32; OPUS_FRAME_SAMPLES], f32) {
     let mut out = [0.0f32; OPUS_FRAME_SAMPLES];
     let mut vad_max = 0.0f32;
-    for (chunk_in, chunk_out) in pcm
-        .chunks_exact(RNNOISE_CHUNK_SAMPLES)
-        .zip(out.chunks_exact_mut(RNNOISE_CHUNK_SAMPLES))
-    {
+    let (input_chunks, _) = pcm.as_chunks::<RNNOISE_CHUNK_SAMPLES>();
+    let (output_chunks, _) = out.as_chunks_mut::<RNNOISE_CHUNK_SAMPLES>();
+    for (chunk_in, chunk_out) in input_chunks.iter().zip(output_chunks) {
         let mut scaled_in = [0.0f32; RNNOISE_CHUNK_SAMPLES];
         for (dst, src) in scaled_in.iter_mut().zip(chunk_in) {
             *dst = src * RNNOISE_PCM_SCALE;
@@ -300,7 +299,7 @@ impl AudioCapturePipeline {
         if channels == 0 {
             return Err("Input device reports zero channels".to_string());
         }
-        let mut resampler = MonoResampler::new(config.sample_rate.into(), OPUS_SAMPLE_RATE)?;
+        let mut resampler = MonoResampler::new(config.sample_rate, OPUS_SAMPLE_RATE)?;
         let dsp = self.clone_dsp_handles();
         let mut input_cursor = 0;
         let mut frame_cursor = 0;
@@ -439,10 +438,10 @@ impl DspHandles {
         let rms = compute_rms_level(&denoised_frame);
         self.mic_test_level.store(f32_to_atomic(rms), Ordering::Release);
 
-        if self.is_mic_test.load(Ordering::Acquire) {
-            if let Some(ref sender) = *self.loopback_sender.read().unwrap() {
-                sender(&denoised_frame);
-            }
+        if self.is_mic_test.load(Ordering::Acquire)
+            && let Some(ref sender) = *self.loopback_sender.read().unwrap()
+        {
+            sender(&denoised_frame);
         }
 
         if is_muted {
@@ -539,9 +538,9 @@ mod tests {
 
         // 440Hz test sine tone
         let mut tone = [0.0f32; OPUS_FRAME_SAMPLES];
-        for i in 0..OPUS_FRAME_SAMPLES {
+        for (i, sample) in tone.iter_mut().enumerate() {
             let t = i as f32 / 48000.0;
-            tone[i] = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.8;
+            *sample = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.8;
         }
 
         let result = pipeline.process_frame_dsp(&tone).unwrap();

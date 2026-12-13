@@ -19,7 +19,7 @@ macro_rules! queries {
         impl BackgroundDatabase<'_> {
             $(
                 pub(crate) async fn $method(&self, $($arg: $ty),*) -> Result<$ret> {
-                    $(let $arg = $owned;)*
+                    let ($($arg,)*) = ($($owned,)*);
                     self.0.run(move |db| db.$method($($passed),*)).await
                 }
             )*

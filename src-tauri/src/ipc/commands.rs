@@ -7,8 +7,7 @@ use crate::network::device_sync::{
     DeviceSyncImportResult, DeviceSyncManager, DeviceSyncTicketPayload,
 };
 use crate::network::file_transfer::{
-    AttachFileResponse, DeviceSyncTicket, DownloadAttachmentResult, FileTransferManager,
-    ImportSyncResult, MAX_INLINE_ATTACHMENT_BYTES,
+    AttachFileResponse, DownloadAttachmentResult, FileTransferManager, MAX_INLINE_ATTACHMENT_BYTES,
 };
 use crate::network::node::{parse_node_id, NodeManager, NodeStatus, UserProfile};
 use crate::network::room::{RoomGossipMessage, RoomManager, RoomState};
@@ -40,7 +39,7 @@ pub async fn update_profile(
         .await;
 
     use tauri::Emitter;
-    let _ = app_handle.emit("profile://updated", &updated);
+    let _ = app_handle.emit(crate::ipc::events::EVENT_PROFILE_UPDATED, &updated);
 
     Ok(updated)
 }
@@ -75,7 +74,7 @@ pub async fn update_profile_avatar(
 
     // 5. Emit event to frontend
     use tauri::Emitter;
-    let _ = app_handle.emit("profile://updated", &updated);
+    let _ = app_handle.emit(crate::ipc::events::EVENT_PROFILE_UPDATED, &updated);
 
     Ok(updated)
 }
@@ -96,8 +95,8 @@ pub async fn add_contact(
 ) -> Result<Contact, String> {
     let contact = node_manager.add_contact(node_id).await?;
     use tauri::Emitter;
-    let _ = app.emit("dm-contact-requests://updated", ());
-    let _ = app.emit("contacts://updated", ());
+    let _ = app.emit(crate::ipc::events::EVENT_DM_CONTACT_REQUESTS_UPDATED, ());
+    let _ = app.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
     Ok(contact)
 }
 
@@ -115,7 +114,7 @@ pub async fn dismiss_dm_contact_request(
     let node_id = parse_node_id(&node_id)?.to_string();
     db.background().dismiss_dm_contact_request(&node_id).await.map_err(|error| error.to_string())?;
     use tauri::Emitter;
-    let _ = app.emit("dm-contact-requests://updated", ());
+    let _ = app.emit(crate::ipc::events::EVENT_DM_CONTACT_REQUESTS_UPDATED, ());
     Ok(())
 }
 
@@ -418,25 +417,24 @@ async fn maybe_broadcast_room_attachment(
     chat_id: &Option<String>,
     resp: &AttachFileResponse,
 ) {
-    if let Some(target) = chat_id {
-        if let Some(room) = room_manager.get_current_room().await {
-            if &room.room_id == target {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64;
-                let gossip_msg = RoomGossipMessage::ChatMessage {
-                    message_id: resp.id.clone(),
-                    sender_id: room.local_node_id.clone(),
-                    content: resp.text.clone(),
-                    attachment_hash: Some(resp.attachment_hash.clone()),
-                    attachment_name: Some(resp.attachment_name.clone()),
-                    timestamp: now,
-                };
-                if let Err(e) = room.broadcast_gossip(gossip_msg).await {
-                    tracing::warn!("Failed to broadcast attachment: {e}");
-                }
-            }
+    if let Some(target) = chat_id
+        && let Some(room) = room_manager.get_current_room().await
+        && &room.room_id == target
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let gossip_msg = RoomGossipMessage::ChatMessage {
+            message_id: resp.id.clone(),
+            sender_id: room.local_node_id.clone(),
+            content: resp.text.clone(),
+            attachment_hash: Some(resp.attachment_hash.clone()),
+            attachment_name: Some(resp.attachment_name.clone()),
+            timestamp: now,
+        };
+        if let Err(e) = room.broadcast_gossip(gossip_msg).await {
+            tracing::warn!("Failed to broadcast attachment: {e}");
         }
     }
 }
@@ -609,10 +607,10 @@ pub async fn send_message(
     ft_manager: State<'_, Arc<FileTransferManager>>,
 ) -> Result<Message, String> {
     let current_room_opt = room_manager.get_current_room().await;
-    if let Some(room) = current_room_opt {
-        if room.room_id == chat_id {
-            return room.send_room_chat(content, attachment_hash, attachment_name).await;
-        }
+    if let Some(room) = current_room_opt
+        && room.room_id == chat_id
+    {
+        return room.send_room_chat(content, attachment_hash, attachment_name).await;
     }
 
     let recipient = parse_node_id(&chat_id).map_err(|_| {
@@ -702,10 +700,10 @@ pub async fn delete_message(
     let for_everyone = for_everyone.unwrap_or(false);
     let msg_opt = db.background().get_message(&message_id).await.map_err(|e| e.to_string())?;
     let remote_message = msg_opt.as_ref().filter(|_| for_everyone);
-    if let Some(msg) = remote_message {
-        if msg.sender_id != room_manager.get_local_node_id().await {
-            return Err("Only the author can delete this message for everyone".to_string());
-        }
+    if let Some(msg) = remote_message
+        && msg.sender_id != room_manager.get_local_node_id().await
+    {
+        return Err("Only the author can delete this message for everyone".to_string());
     }
     let active_room = if let Some(msg) = remote_message {
         room_manager.get_current_room().await.filter(|room| room.room_id == msg.chat_id)
@@ -742,7 +740,7 @@ pub async fn delete_contact(
     let node_id = parse_node_id(&node_id)?.to_string();
     db.background().delete_contact(&node_id).await.map_err(|e| e.to_string())?;
     use tauri::Emitter;
-    let _ = app_handle.emit("contacts://updated", ());
+    let _ = app_handle.emit(crate::ipc::events::EVENT_CONTACTS_UPDATED, ());
     Ok(())
 }
 
@@ -842,25 +840,6 @@ pub async fn get_saved_themes(app_handle: tauri::AppHandle) -> Result<String, St
     } else {
         Ok("{}".to_string())
     }
-}
-
-#[tauri::command]
-pub async fn sync_devices(
-    ft_manager: State<'_, Arc<FileTransferManager>>,
-) -> Result<DeviceSyncTicket, String> {
-    ft_manager.sync_devices().await
-}
-
-#[tauri::command]
-pub async fn import_sync_ticket(
-    ticket: String,
-    confirmed: bool,
-    ft_manager: State<'_, Arc<FileTransferManager>>,
-) -> Result<ImportSyncResult, String> {
-    if !confirmed {
-        return Err("Confirm the history import first".to_string());
-    }
-    ft_manager.import_sync_ticket(&ticket).await
 }
 
 #[tauri::command]

@@ -1,6 +1,8 @@
 use rusqlite::{Connection, Result, TransactionBehavior};
 
-const MIGRATIONS: &[(i64, fn(&Connection) -> Result<()>)] = &[
+type Migration = (i64, fn(&Connection) -> Result<()>);
+
+const MIGRATIONS: &[Migration] = &[
     (1, initial_schema),
     (2, dm_outbox),
     (3, message_indexes),

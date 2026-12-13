@@ -12,7 +12,7 @@
 
   // Global listener for background avatar downloads from P2P peers
   if (typeof window !== "undefined") {
-    listen<string>("avatar://downloaded", async (event) => {
+    listen<string>(EVENTS.avatarDownloaded, async (event) => {
       const h = cleanHash(event.payload || "");
       if (h) {
         try {
@@ -28,6 +28,7 @@
 </script>
 
 <script lang="ts">
+  import { EVENTS } from "../events";
   let {
     hash = null,
     src = null,

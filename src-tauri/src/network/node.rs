@@ -285,13 +285,13 @@ impl NodeManager {
     fn load_or_create_identity(
         db: &Database,
     ) -> rusqlite::Result<(SecretKey, LocalProfile)> {
-        if let Some(profile) = db.get_local_profile()? {
-            if profile.secret_key_bytes.len() == 32 {
-                let mut key_bytes = [0u8; 32];
-                key_bytes.copy_from_slice(&profile.secret_key_bytes);
-                let secret_key = SecretKey::from_bytes(&key_bytes);
-                return Ok((secret_key, profile));
-            }
+        if let Some(profile) = db.get_local_profile()?
+            && profile.secret_key_bytes.len() == 32
+        {
+            let mut key_bytes = [0u8; 32];
+            key_bytes.copy_from_slice(&profile.secret_key_bytes);
+            let secret_key = SecretKey::from_bytes(&key_bytes);
+            return Ok((secret_key, profile));
         }
 
         let secret_key = SecretKey::generate();
@@ -711,10 +711,10 @@ async fn watch_endpoint_status(
             }
         };
 
-        if changed {
-            if let Some(app) = app_handle.read().await.as_ref() {
-                let _ = app.emit(EVENT_NODE_STATUS_CHANGED, &snapshot);
-            }
+        if changed
+            && let Some(app) = app_handle.read().await.as_ref()
+        {
+            let _ = app.emit(EVENT_NODE_STATUS_CHANGED, &snapshot);
         }
     }
 }

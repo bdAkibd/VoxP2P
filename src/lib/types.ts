@@ -52,6 +52,10 @@ export interface ContextMenuItem {
   separator?: boolean;
 }
 
+export interface ChatMessagePayload {
+  message: Message;
+}
+
 export interface MessageEditedPayload {
   message_id: string;
   new_content: string;
@@ -100,19 +104,6 @@ export interface AttachFileResponse {
 export interface DownloadAttachmentResult {
   saved_path: string;
   data_url?: string | null;
-}
-
-export interface DeviceSyncTicket {
-  ticket: string;
-  blob_hash: string;
-  contacts_count: number;
-  messages_count: number;
-  exported_at: number;
-}
-
-export interface ImportSyncResult {
-  contacts_imported: number;
-  messages_imported: number;
 }
 
 export interface DirectCallRingPayload {

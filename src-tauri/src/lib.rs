@@ -72,7 +72,7 @@ fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
                         let next_mute = !is_muted;
                         audio_manager.set_mute(next_mute);
                         refresh_tray_labels(app);
-                        let _ = app.emit("audio://mute-toggled", next_mute);
+                        let _ = app.emit(crate::ipc::events::EVENT_MUTE_TOGGLED, next_mute);
                     }
                 }
                 "disconnect_call" => {
@@ -136,7 +136,6 @@ use ipc::commands::{
     get_saved_themes,
     get_undelivered_messages,
     import_from_sync_qr,
-    import_sync_ticket,
     join_room,
     leave_room,
     list_audio_devices,
@@ -162,7 +161,6 @@ use ipc::commands::{
     start_device_sync_host,
     stop_device_sync_host,
     start_direct_call,
-    sync_devices,
     transfer_host,
     update_profile,
     update_profile_avatar,
@@ -290,8 +288,6 @@ pub fn run() {
             set_rnnoise,
             save_theme,
             get_saved_themes,
-            sync_devices,
-            import_sync_ticket,
             start_device_sync_host,
             stop_device_sync_host,
             import_from_sync_qr,

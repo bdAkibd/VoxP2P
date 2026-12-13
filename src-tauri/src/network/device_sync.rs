@@ -341,10 +341,10 @@ impl DeviceSyncManager {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(SYNC_TIMEOUT_SECS)).await;
             let mut guard = handler_clone.write().await;
-            if let Some(ref current) = *guard {
-                if Arc::ptr_eq(current, &session) {
-                    *guard = None;
-                }
+            if let Some(ref current) = *guard
+                && Arc::ptr_eq(current, &session)
+            {
+                *guard = None;
             }
         });
 
@@ -513,6 +513,24 @@ mod tests {
         let host_id = host_key.public().to_string();
         let approved = SecretKey::generate().public().to_string();
         host_db.accept_dm_contact(&approved).unwrap();
+        host_db.insert_or_update_contact(&Contact {
+            node_id: approved.clone(),
+            nickname: "Sync contact".into(),
+            avatar_path: None,
+            custom_volume: 1.0,
+            last_seen: 0,
+        }).unwrap();
+        host_db.insert_message(&Message {
+            id: "sync-message".into(),
+            chat_id: approved.clone(),
+            sender_id: host_id.clone(),
+            content: "Synced chat history".into(),
+            attachment_hash: None,
+            attachment_name: None,
+            timestamp: 100,
+            delivered: 1,
+            is_edited: 0,
+        }).unwrap();
         let handler = DynamicSyncHandler::default();
         let endpoint = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
@@ -555,6 +573,8 @@ mod tests {
             assert!(!session.completed.load(Ordering::Acquire));
             let result = manager.import_from_sync_qr(&make_ticket(&addr, &token)).await.unwrap();
             assert_eq!(result.node_id, host_id);
+            assert_eq!(result.contacts_imported, 1);
+            assert_eq!(result.messages_imported, 1);
             assert!(session.completed.load(Ordering::Acquire));
             assert!(db.dm_contact_accepted(&approved).unwrap());
             assert_eq!(recipient.get_endpoint().await.unwrap().id().to_string(), host_id);
@@ -564,6 +584,10 @@ mod tests {
         }
         {
             let reopened = Database::open_encrypted(&path, &db_key).unwrap();
+            assert_eq!(reopened.get_contact(&approved).unwrap().unwrap().nickname, "Sync contact");
+            let message = reopened.get_message("sync-message").unwrap().unwrap();
+            assert_eq!(message.chat_id, approved);
+            assert_eq!(message.content, "Synced chat history");
             let restarted = NodeManager::new(reopened, directory.clone()).unwrap();
             assert_eq!(restarted.get_node_id().await, host_id);
         }

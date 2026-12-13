@@ -201,7 +201,6 @@ export const uk: TranslationSchema = {
     borderRadius: "Радіус заокруглення",
     // Sync & QR
     confirmQrImport: "Замінити локальний профіль обліковим записом із цього QR-коду та об’єднати історію чатів? Ваш NodeId у VoxP2P зміниться.",
-    confirmHistoryImport: "Імпортувати контакти та історію чатів із цього квитка?",
     dmPrivacyTitle: "Приватні повідомлення",
     dmContactsOnly: "Приймати повідомлення лише від підтверджених контактів",
     dmContactsOnlyDesc: "Якщо параметр вимкнено, незнайомі користувачі можуть надіслати запит на додавання до контактів.",
@@ -222,10 +221,6 @@ export const uk: TranslationSchema = {
     pasteTicket: "Вставити Ticket",
     importSync: "Імпортувати дані",
     syncSuccess: "Синхронізацію завершено: імпортовано {contacts} контактів та {messages} повідомлень.",
-    legacySyncTitle: "Сумісний Blob Sync",
-    legacySyncDesc: "Ручний експорт через стандартні рядки квитків iroh-blobs.",
-    generateLegacyTicket: "Згенерувати звичайний Ticket",
-    importLegacyTicket: "Імпортувати звичайний Ticket",
     // Language
     languageTitle: "🌐 Мова інтерфейсу",
     languageDesc: "Оберіть зручну для вас мову додатка. Зміни застосовуються негайно та зберігаються між перезапусками.",

@@ -115,24 +115,24 @@ impl RoomTicket {
         let payload = clean.strip_prefix("ticket_").unwrap_or(clean);
 
         // 1. Try base32 decode (standard for ticket_...)
-        if let Ok(bytes) = data_encoding::BASE32_NOPAD.decode(payload.as_bytes()) {
-            if let Ok(ticket) = serde_json::from_slice::<Self>(&bytes) {
-                return Ok(ticket);
-            }
+        if let Ok(bytes) = data_encoding::BASE32_NOPAD.decode(payload.as_bytes())
+            && let Ok(ticket) = serde_json::from_slice::<Self>(&bytes)
+        {
+            return Ok(ticket);
         }
 
         // 2. Try URL-safe base64 decode
-        if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) {
-            if let Ok(ticket) = serde_json::from_slice::<Self>(&bytes) {
-                return Ok(ticket);
-            }
+        if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload)
+            && let Ok(ticket) = serde_json::from_slice::<Self>(&bytes)
+        {
+            return Ok(ticket);
         }
 
         // 3. Try standard base64 decode
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload) {
-            if let Ok(ticket) = serde_json::from_slice::<Self>(&bytes) {
-                return Ok(ticket);
-            }
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload)
+            && let Ok(ticket) = serde_json::from_slice::<Self>(&bytes)
+        {
+            return Ok(ticket);
         }
 
         // 4. Try raw JSON string
@@ -160,42 +160,6 @@ impl FromStr for RoomTicket {
 pub struct ProfileHandshake {
     pub nickname: String,
     pub avatar_hash: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerJoinedMessage {
-    pub node_id: String,
-    pub nickname: String,
-    pub avatar_hash: Option<String>,
-    pub join_timestamp: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HeartbeatMessage {
-    pub host_id: String,
-    pub timestamp: u64,
-    pub peer_list: Vec<String>,
-    #[serde(default)]
-    pub peers: Vec<PeerInfo>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TransferHostMessage {
-    pub new_host_id: String,
-    pub signature: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerStateUpdateMessage {
-    pub node_id: String,
-    pub is_muted: bool,
-    pub is_deafened: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RelayRequestMessage {
-    pub from_node: String,
-    pub target_node: String,
 }
 
 /// Serializable gossip control messages for room management.
@@ -732,8 +696,19 @@ pub struct RoomSession {
     gossip_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+#[derive(Default)]
+struct RoomCallbacks {
+    host_changed_cb: Option<HostChangedCallback>,
+    chat_message_cb: Option<ChatMessageCallback>,
+    peers_updated_cb: Option<PeersUpdatedCallback>,
+    peer_joined_cb: Option<PeerJoinedCallback>,
+    chat_edit_cb: Option<ChatMessageEditedCallback>,
+    chat_delete_cb: Option<ChatMessageDeletedCallback>,
+}
+
 impl RoomSession {
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         room_id: String,
         local_node_id: String,
         secret_key: SecretKey,
@@ -742,90 +717,29 @@ impl RoomSession {
         host_changed_cb: Option<HostChangedCallback>,
         chat_message_cb: Option<ChatMessageCallback>,
     ) -> Arc<Self> {
-        Self::with_all_callbacks(
-            room_id,
-            local_node_id,
-            secret_key,
-            initial_host_id,
-            db,
-            host_changed_cb,
-            chat_message_cb,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-
-    pub fn with_callbacks(
-        room_id: String,
-        local_node_id: String,
-        secret_key: SecretKey,
-        initial_host_id: String,
-        db: Database,
-        host_changed_cb: Option<HostChangedCallback>,
-        chat_message_cb: Option<ChatMessageCallback>,
-        peers_updated_cb: Option<PeersUpdatedCallback>,
-    ) -> Arc<Self> {
-        Self::with_all_callbacks(
-            room_id,
-            local_node_id,
-            secret_key,
-            initial_host_id,
-            db,
-            host_changed_cb,
-            chat_message_cb,
-            peers_updated_cb,
-            None,
-            None,
-            None,
-        )
-    }
-
-    pub fn with_all_callbacks(
-        room_id: String,
-        local_node_id: String,
-        secret_key: SecretKey,
-        initial_host_id: String,
-        db: Database,
-        host_changed_cb: Option<HostChangedCallback>,
-        chat_message_cb: Option<ChatMessageCallback>,
-        peers_updated_cb: Option<PeersUpdatedCallback>,
-        peer_joined_cb: Option<PeerJoinedCallback>,
-        chat_edit_cb: Option<ChatMessageEditedCallback>,
-        chat_delete_cb: Option<ChatMessageDeletedCallback>,
-    ) -> Arc<Self> {
-        let gossip_topic = default_gossip_topic(&room_id);
         Self::with_topic_and_callbacks(
-            gossip_topic,
+            default_gossip_topic(&room_id),
             room_id,
             local_node_id,
             secret_key,
             initial_host_id,
             db,
-            host_changed_cb,
-            chat_message_cb,
-            peers_updated_cb,
-            peer_joined_cb,
-            chat_edit_cb,
-            chat_delete_cb,
+            RoomCallbacks {
+                host_changed_cb,
+                chat_message_cb,
+                ..RoomCallbacks::default()
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_topic_and_callbacks(
+    fn with_topic_and_callbacks(
         gossip_topic: [u8; 32],
         room_id: String,
         local_node_id: String,
         secret_key: SecretKey,
         initial_host_id: String,
         db: Database,
-        host_changed_cb: Option<HostChangedCallback>,
-        chat_message_cb: Option<ChatMessageCallback>,
-        peers_updated_cb: Option<PeersUpdatedCallback>,
-        peer_joined_cb: Option<PeerJoinedCallback>,
-        chat_edit_cb: Option<ChatMessageEditedCallback>,
-        chat_delete_cb: Option<ChatMessageDeletedCallback>,
+        callbacks: RoomCallbacks,
     ) -> Arc<Self> {
         let (broadcast_tx, _) = broadcast::channel(256);
         let (forwarded_datagram_tx, _) = broadcast::channel(1024);
@@ -840,7 +754,7 @@ impl RoomSession {
         let gossip_sender = Arc::new(Mutex::new(None));
         let now = unix_millis();
         let previous = LAST_JOIN_TIMESTAMP
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 Some(now.max(last.saturating_add(1)))
             })
             .expect("join timestamp update always succeeds");
@@ -859,12 +773,12 @@ impl RoomSession {
             forwarded_datagram_tx,
             relay_targets,
             db,
-            host_changed_cb: host_changed_cb.clone(),
-            chat_message_cb,
-            chat_edit_cb,
-            chat_delete_cb,
-            peers_updated_cb: peers_updated_cb.clone(),
-            peer_joined_cb,
+            host_changed_cb: callbacks.host_changed_cb,
+            chat_message_cb: callbacks.chat_message_cb,
+            chat_edit_cb: callbacks.chat_edit_cb,
+            chat_delete_cb: callbacks.chat_delete_cb,
+            peers_updated_cb: callbacks.peers_updated_cb,
+            peer_joined_cb: callbacks.peer_joined_cb,
             avatar_cb: Arc::new(RwLock::new(None)),
             gossip_sender: gossip_sender.clone(),
             join_timestamp,
@@ -1181,9 +1095,8 @@ impl RoomSession {
         Ok(())
     }
 
-    /// Implements manual host transfer:
-    /// 1. Verifies caller is current host.
-    /// Broadcasts the new host in a signed room envelope before updating local state.
+    /// Verifies the caller is the current host and broadcasts the new host
+    /// in a signed room envelope before updating local state.
     pub async fn transfer_host(&self, target_node_id: &str) -> Result<(), String> {
         let mut state = self.state.write().await;
 
@@ -1369,10 +1282,10 @@ impl RoomSession {
                     self.db.background()
                         .handle_profile_handshake(&node_id, &nickname, avatar_hash.as_deref()).await
                         .map_err(|e| e.to_string())?;
-                    if let Some(hash) = avatar_hash {
-                        if let Some(cb) = self.avatar_cb.read().await.clone() {
-                            cb(&node_id, &hash);
-                        }
+                    if let Some(hash) = avatar_hash
+                        && let Some(cb) = self.avatar_cb.read().await.clone()
+                    {
+                        cb(&node_id, &hash);
                     }
                 }
             }
@@ -1616,10 +1529,10 @@ impl RoomSession {
                 {
                     return Err("message ID already belongs to a different chat".to_string());
                 }
-                if inserted {
-                    if let Some(ref cb) = self.chat_message_cb {
-                        cb(&msg);
-                    }
+                if inserted
+                    && let Some(ref cb) = self.chat_message_cb
+                {
+                    cb(&msg);
                 }
             }
             RoomGossipMessage::MessageEdited { message_id, new_content } => {
@@ -2308,14 +2221,13 @@ impl RoomManager {
             if direct_call.as_ref().is_some_and(|call| call.caller == call.recipient) {
                 return Err("Cannot call your own node".to_string());
             }
-            if let Some(existing) = &inner.current_room {
-                if existing.local_node_id == inner.local_node_id
-                    && direct_call.is_none()
-                    && existing.direct_call.get().is_none()
-                    && existing.state.read().await.room_name == input
-                {
-                    return Ok(existing.clone());
-                }
+            if let Some(existing) = &inner.current_room
+                && existing.local_node_id == inner.local_node_id
+                && direct_call.is_none()
+                && existing.direct_call.get().is_none()
+                && existing.state.read().await.room_name == input
+            {
+                return Ok(existing.clone());
             }
             let mut ticket = RoomTicket::new(input, direct_call);
             if let Some(nm) = &self.node_manager {
@@ -2346,10 +2258,10 @@ impl RoomManager {
             inner.local_node_id.clone()
         };
 
-        if let Some(existing) = &inner.current_room {
-            if existing.gossip_topic == topic_id && existing.local_node_id == inner.local_node_id {
-                return Ok(existing.clone());
-            }
+        if let Some(existing) = &inner.current_room
+            && existing.gossip_topic == topic_id && existing.local_node_id == inner.local_node_id
+        {
+            return Ok(existing.clone());
         }
 
         let mut bootstrap_ids = Vec::new();
@@ -2461,12 +2373,14 @@ impl RoomManager {
             inner.secret_key.clone(),
             effective_host_id.clone(),
             self.db.clone(),
-            host_changed_cb,
-            chat_message_cb,
-            peers_updated_cb.clone(),
-            Some(peer_joined_cb),
-            chat_edit_cb,
-            chat_delete_cb,
+            RoomCallbacks {
+                host_changed_cb,
+                chat_message_cb,
+                peers_updated_cb: peers_updated_cb.clone(),
+                peer_joined_cb: Some(peer_joined_cb),
+                chat_edit_cb,
+                chat_delete_cb,
+            },
         );
 
         if let Some(s) = gossip_sender {
@@ -2682,7 +2596,7 @@ impl RoomManager {
         }
         if let Some(ref app) = self.app_handle {
             use tauri::Emitter;
-            let _ = app.emit("room://left", ());
+            let _ = app.emit(crate::ipc::events::EVENT_ROOM_LEFT, ());
         }
     }
 

@@ -218,7 +218,6 @@ export interface TranslationSchema {
     // Sync & QR
     syncTitle: string;
     confirmQrImport: string;
-    confirmHistoryImport: string;
     dmPrivacyTitle: string;
     dmContactsOnly: string;
     dmContactsOnlyDesc: string;
@@ -238,10 +237,6 @@ export interface TranslationSchema {
     pasteTicket: string;
     importSync: string;
     syncSuccess: string;
-    legacySyncTitle: string;
-    legacySyncDesc: string;
-    generateLegacyTicket: string;
-    importLegacyTicket: string;
     // Language
     languageTitle: string;
     languageDesc: string;

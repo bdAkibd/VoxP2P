@@ -2,8 +2,6 @@
   import { onMount, onDestroy } from "svelte";
   import type {
     AudioDeviceInfo,
-    DeviceSyncTicket,
-    ImportSyncResult,
     DeviceSyncTicketPayload,
     DeviceSyncImportResult,
     SyncHostCompletedPayload,
@@ -216,13 +214,6 @@
   let cameraStream: MediaStream | null = null;
   let cameraScanInterval: any = null;
 
-  // Legacy Blob Sync State
-  let syncTicket = $state<DeviceSyncTicket | null>(null);
-  let importTicketInput = $state<string>("");
-  let syncResult = $state<ImportSyncResult | null>(null);
-  let syncLoading = $state<boolean>(false);
-  let syncError = $state<string | null>(null);
-  let copyFeedback = $state<boolean>(false);
   let dmContactsOnly = $state(false);
   let dmSettingsBusy = $state(false);
   let dmSettingsError = $state<string | null>(null);
@@ -668,43 +659,6 @@
   async function handleToggleRnnoise() {
     rnnoiseEnabled = !rnnoiseEnabled;
     await api.setAppSetting("rnnoise_enabled", rnnoiseEnabled ? "true" : "false");
-  }
-
-
-  async function handleGenerateSyncTicket() {
-    syncLoading = true;
-    syncError = null;
-    try {
-      syncTicket = await api.syncDevices();
-    } catch (err: any) {
-      syncError = err?.toString() || "Failed to generate pairing ticket";
-    } finally {
-      syncLoading = false;
-    }
-  }
-
-  function copySyncTicket() {
-    if (!syncTicket?.ticket) return;
-    navigator.clipboard.writeText(syncTicket.ticket);
-    copyFeedback = true;
-    setTimeout(() => {
-      copyFeedback = false;
-    }, 2000);
-  }
-
-  async function handleImportSyncTicket() {
-    if (!importTicketInput.trim() || syncLoading) return;
-    if (!window.confirm(t("settings.confirmHistoryImport"))) return;
-    syncLoading = true;
-    syncError = null;
-    try {
-      syncResult = await api.importSyncTicket(importTicketInput.trim(), true);
-      onSyncCompleted?.();
-    } catch (err: any) {
-      syncError = err?.toString() || "Failed to import sync ticket";
-    } finally {
-      syncLoading = false;
-    }
   }
 
   function getActiveTabTitle(tab: typeof activeTab): string {
@@ -1297,63 +1251,6 @@
               </div>
             </div>
           </div>
-        </div>
-
-        <!-- Advanced Blob History Export (Legacy / Backup) -->
-        <div class="settings-group collapsed-group">
-          <details class="advanced-sync-details">
-            <summary class="advanced-sync-summary">
-              📦 {t("settings.legacySyncTitle")}
-            </summary>
-            <div class="advanced-sync-content">
-              <p class="section-desc">
-                {t("settings.legacySyncDesc")}
-              </p>
-              <button class="btn-secondary" onclick={handleGenerateSyncTicket} disabled={syncLoading}>
-                {syncLoading ? t("common.loading") : t("settings.generateLegacyTicket")}
-              </button>
-              {#if syncTicket}
-                <div class="sync-ticket-box">
-                  <div class="sync-stats">
-                    <span>✓ Exported {syncTicket.contacts_count} contacts & {syncTicket.messages_count} messages</span>
-                  </div>
-                  <div class="ticket-row">
-                    <input type="text" class="ticket-input" readonly value={syncTicket.ticket} />
-                    <button class="btn-secondary" onclick={copySyncTicket}>
-                      {copyFeedback ? "✓ " + t("common.copied") : t("common.copy")}
-                    </button>
-                  </div>
-                </div>
-              {/if}
-
-              <div class="import-blob-block">
-                <label for="import-sync-ticket-input" class="input-sublabel">{t("settings.importLegacyTicket")}:</label>
-                <textarea
-                  id="import-sync-ticket-input"
-                  class="sync-textarea"
-                  placeholder="Paste blob ticket here..."
-                  bind:value={importTicketInput}
-                ></textarea>
-                <button
-                  class="btn-secondary"
-                  onclick={handleImportSyncTicket}
-                  disabled={syncLoading || !importTicketInput.trim()}
-                >
-                  {syncLoading ? t("common.loading") : t("settings.importLegacyTicket")}
-                </button>
-                {#if syncResult}
-                  <div class="sync-success-box">
-                    ✓ {t("settings.syncSuccess", { contacts: syncResult.contacts_imported, messages: syncResult.messages_imported })}
-                  </div>
-                {/if}
-                {#if syncError}
-                  <div class="sync-error-box">
-                    ✕ {syncError}
-                  </div>
-                {/if}
-              </div>
-            </div>
-          </details>
         </div>
 
       {:else if activeTab === "language"}
@@ -2053,27 +1950,6 @@
     cursor: pointer;
   }
 
-  .sync-ticket-box {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    background: var(--surface-card);
-    padding: 12px;
-    border-radius: var(--border-radius);
-    border: var(--border-width) solid var(--border-color);
-  }
-
-  .sync-stats {
-    font-size: 0.82rem;
-    color: var(--online-status-color);
-    font-weight: 600;
-  }
-
-  .ticket-row {
-    display: flex;
-    gap: 8px;
-  }
-
   .ticket-input {
     flex: 1;
     background: var(--bg-primary);
@@ -2083,24 +1959,6 @@
     color: var(--text-primary);
     font-size: 0.8rem;
     font-family: monospace;
-  }
-
-  .sync-textarea {
-    width: 100%;
-    min-height: 70px;
-    background: var(--bg-primary);
-    border: var(--border-width) solid var(--border-color);
-    border-radius: var(--border-radius);
-    padding: 10px;
-    color: var(--text-primary);
-    font-size: 0.82rem;
-    font-family: monospace;
-    resize: vertical;
-  }
-
-  .sync-textarea:focus {
-    outline: none;
-    border-color: var(--accent-primary);
   }
 
   .sync-success-box {
@@ -2564,45 +2422,6 @@
   .highlight {
     font-weight: 500;
     font-size: 0.85rem;
-  }
-
-  .collapsed-group {
-    background: transparent;
-    border-top: var(--border-width) solid var(--border-color);
-    padding-top: 14px;
-    margin-top: 6px;
-  }
-
-  .advanced-sync-details {
-    width: 100%;
-  }
-
-  .advanced-sync-summary {
-    font-size: 0.85rem;
-    color: var(--text-muted);
-    cursor: pointer;
-    font-weight: 600;
-    user-select: none;
-  }
-
-  .advanced-sync-summary:hover {
-    color: var(--text-primary);
-  }
-
-  .advanced-sync-content {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    margin-top: 10px;
-    padding-left: 10px;
-    border-left: 2px solid var(--border-color);
-  }
-
-  .import-blob-block {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 6px;
   }
 
   /* Language Selection Tab */

@@ -1,43 +1,31 @@
 use serde::{Deserialize, Serialize};
-use crate::audio::mixer::PeerVolumeLevel;
 use crate::storage::models::ChatMessage;
 
-pub const EVENT_VOLUME_LEVELS: &str = "voxp2p://volume-levels";
 pub const EVENT_AUDIO_LEVELS: &str = "audio://levels";
 pub const EVENT_LOCAL_INPUT_LEVEL: &str = "audio://local-input-level";
-pub const EVENT_ROOM_STATE: &str = "voxp2p://room-state";
 
 pub const EVENT_CHAT_MESSAGE: &str = "voxp2p://chat-message";
-pub const EVENT_CHAT_MESSAGE_RECEIVED: &str = "chat://message-received";
 pub const EVENT_CHAT_MESSAGE_DELIVERED: &str = "chat://message-delivered";
 pub const EVENT_CHAT_MESSAGE_EDITED: &str = "chat://message-edited";
 pub const EVENT_CHAT_MESSAGE_DELETED: &str = "chat://message-deleted";
 pub const EVENT_CALL_INCOMING_RING: &str = "call://incoming-ring";
-pub const EVENT_FILE_TRANSFER: &str = "voxp2p://file-transfer";
 pub const EVENT_TRANSFER_PROGRESS: &str = "transfer://progress";
 pub const EVENT_HOST_CHANGED: &str = "room://host-changed";
 pub const EVENT_PEERS_UPDATED: &str = "room://peers-updated";
 pub const EVENT_SYNC_HOST_COMPLETED: &str = "sync://host-completed";
 pub const EVENT_SYNC_IMPORT_COMPLETED: &str = "sync://import-completed";
 pub const EVENT_NODE_STATUS_CHANGED: &str = "node://status-changed";
-
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VolumeLevelsPayload {
-    pub levels: Vec<PeerVolumeLevel>,
-}
+pub const EVENT_MUTE_TOGGLED: &str = "audio://mute-toggled";
+pub const EVENT_ROOM_LEFT: &str = "room://left";
+pub const EVENT_PROFILE_UPDATED: &str = "profile://updated";
+pub const EVENT_CONTACTS_UPDATED: &str = "contacts://updated";
+pub const EVENT_DM_CONTACT_REQUESTS_UPDATED: &str = "dm-contact-requests://updated";
+pub const EVENT_AVATAR_DOWNLOADED: &str = "avatar://downloaded";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalInputLevelPayload {
     pub db: f32,
     pub percent: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoomStatePayload {
-    pub room_id: String,
-    pub host_node_id: String,
-    pub peer_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,15 +53,6 @@ pub struct MessageDeletedPayload {
 pub struct DirectCallRingPayload {
     pub caller_id: String,
     pub room_ticket: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileTransferPayload {
-    pub hash: String,
-    pub filename: String,
-    pub total_bytes: u64,
-    pub transferred_bytes: u64,
-    pub is_complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

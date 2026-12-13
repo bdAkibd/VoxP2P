@@ -201,7 +201,6 @@ export const es: TranslationSchema = {
     borderRadius: "Radio de curvatura",
     // Sync & QR
     confirmQrImport: "¿Reemplazar tu perfil local con la cuenta de este código QR y combinar el historial de chats? Tu ID de nodo de VoxP2P cambiará.",
-    confirmHistoryImport: "¿Importar los contactos y el historial de chats de este ticket?",
     dmPrivacyTitle: "Mensajes directos",
     dmContactsOnly: "Aceptar mensajes directos solo de contactos aprobados",
     dmContactsOnlyDesc: "Si se desactiva, las personas desconocidas pueden enviar una solicitud de contacto.",
@@ -222,10 +221,6 @@ export const es: TranslationSchema = {
     pasteTicket: "Pegar Ticket",
     importSync: "Importar datos",
     syncSuccess: "Sincronización completada: {contacts} contactos y {messages} mensajes importados.",
-    legacySyncTitle: "Blob Sync compatible",
-    legacySyncDesc: "Exportación manual de tickets utilizando cadenas estándar de iroh-blobs.",
-    generateLegacyTicket: "Generar Ticket clásico",
-    importLegacyTicket: "Importar Ticket clásico",
     // Language
     languageTitle: "🌐 Idioma de la interfaz",
     languageDesc: "Selecciona tu idioma preferido. Los cambios se aplican de inmediato y se conservan entre reinicios.",

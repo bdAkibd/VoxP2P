@@ -201,7 +201,6 @@ export const en: TranslationSchema = {
     borderRadius: "Border Radius",
     // Sync & QR
     confirmQrImport: "Replace your local profile with the account from this QR code and merge its chat history? Your VoxP2P node ID will change.",
-    confirmHistoryImport: "Import contacts and chat history from this ticket?",
     dmPrivacyTitle: "Direct messages",
     dmContactsOnly: "Accept DMs from approved contacts only",
     dmContactsOnlyDesc: "When off, people you haven’t approved can send a contact request.",
@@ -222,10 +221,6 @@ export const en: TranslationSchema = {
     pasteTicket: "Paste Ticket",
     importSync: "Import Data",
     syncSuccess: "Sync completed: {contacts} contacts, {messages} messages imported.",
-    legacySyncTitle: "Legacy Blob Sync",
-    legacySyncDesc: "Manual ticket export using standard iroh-blobs ticket strings.",
-    generateLegacyTicket: "Generate Legacy Ticket",
-    importLegacyTicket: "Import Legacy Ticket",
     // Language
     languageTitle: "🌐 Interface Language",
     languageDesc: "Select your preferred application language. Changes apply immediately and are persisted across restarts.",
