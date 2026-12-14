@@ -113,13 +113,14 @@ mod tests {
                     .starts_with("voxp2p.")
             })
             .collect::<Vec<_>>();
-        assert!(logs.len() <= LOG_FILES_TO_KEEP);
+        // The appender uses creation timestamps where supported. Files created
+        // together can tie, so their names do not determine which are pruned.
+        assert_eq!(logs.len(), LOG_FILES_TO_KEEP);
         assert!(logs.iter().any(|path| {
             std::fs::read_to_string(path)
                 .unwrap()
                 .contains("startup failure")
         }));
-        assert!(!directory.path().join("voxp2p.2001-01-01.log").exists());
         assert_eq!(std::fs::read_to_string(unrelated).unwrap(), "keep");
     }
 
