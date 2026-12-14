@@ -42,6 +42,21 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
+      - name: Install CMake with Visual Studio 2026 support for Opus
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: cmake==4.4.4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = python -c "import cmake; print(cmake.CMAKE_BIN_DIR)"
+          $cmake = Join-Path $bin 'cmake.exe'
+          & $cmake --version
+          if (-not (& $cmake --help | Select-String -SimpleMatch 'Visual Studio 18 2026')) {
+            throw 'CMake lacks the Visual Studio 2026 generator'
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE=$cmake"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+
       - name: Install Perl and NASM for vendored OpenSSL (SQLCipher)
         if: matrix.platform == 'windows-latest'
         shell: pwsh

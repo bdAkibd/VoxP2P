@@ -30,7 +30,7 @@ VoxP2P ships a Svelte 5 and TypeScript interface in Tauri 2 on Windows, Linux, m
 
 ## Android build and runtime
 
-The minimum is **Android 10 / API 29**. The [Android workflow](.github/workflows/android.yml) uses JDK 17, Android SDK Platform 34, Build Tools 34.0.0, NDK 29.0.14206865, and the ARM64, ARMv7, and x86_64 Rust targets. The native project in `src-tauri/gen/android` contains the keystore and call service code.
+The minimum is **Android 10 / API 29**. The [Android workflow](.github/workflows/android.yml) uses JDK 17, Android SDK Platform 37.0, Build Tools 36.0.0, NDK 29.0.14206865, and the ARM64, ARMv7, and x86_64 Rust targets. The native project in `src-tauri/gen/android` contains the keystore and call service code.
 
 Set `ANDROID_HOME` to your SDK directory and `NDK_HOME` to the installed NDK. Example for Windows PowerShell:
 
@@ -42,3 +42,9 @@ $env:NDK_HOME = "$env:ANDROID_HOME\ndk\29.0.14206865"
 Use `npm run tauri android dev` with a connected device or emulator and `npm run tauri android build -- --apk --target aarch64` for an ARM64 APK. Build outputs are under `src-tauri/gen/android/app/build/outputs/apk/`.
 
 The app requests microphone access when joining or calling, camera access when scanning a pairing code, and notification permission where Android requires it. Active calls use a microphone foreground service and partial wake lock. The Android manifest disables app backups and the extraction rules exclude database and preference data from cloud backup and device transfer.
+
+### Android signing
+
+Branch builds use debug signing. Release tags require three GitHub Actions repository secrets. Set `ANDROID_KEYSTORE_BASE64` to the Base64-encoded release keystore, `ANDROID_KEY_ALIAS` to its signing key alias and `ANDROID_KEYSTORE_PASSWORD` to the store password. Set `ANDROID_KEY_PASSWORD` only if the key password differs. Keep a separate secure backup of the keystore and password for future updates.
+
+The workflow aligns native libraries for 16 KB pages before signing. It verifies the signature and alignment of each APK and checks that all three architectures are present before uploading.

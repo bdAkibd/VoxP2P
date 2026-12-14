@@ -1,6 +1,6 @@
 [package]
 name = "voxp2p"
-version = "0.1.0"
+version = "0.6.2"
 description = "100% serverless P2P voice & text chat application"
 authors = ["VoxP2P Contributors"]
 edition = "2024"
@@ -61,6 +61,11 @@ tauri-plugin-barcode-scanner = "2"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1"
+
+# Twenty local peers verify each other's signed presence messages in real time.
+# Keep the production timeouts and signature checks in the integration test.
+[profile.test.package.curve25519-dalek]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

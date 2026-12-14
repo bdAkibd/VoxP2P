@@ -38,7 +38,8 @@
     onDirectCall?: (nodeId: string) => void;
   } = $props();
 
-  let messageInput = $state("");
+  const drafts = $state<Record<string, string>>({});
+  let messageInput = $derived(drafts[activeChatId] ?? "");
   let sendError = $state<string | null>(null);
   let isSending = $state(false);
   let messagesContainer = $state<HTMLDivElement | null>(null);
@@ -73,6 +74,7 @@
 
   $effect(() => {
     // Listen for file transfer progress
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     api.onTransferProgress((payload) => {
       transferProgressMap[payload.hash] = payload;
@@ -80,13 +82,15 @@
         downloadedHashes[payload.hash] = true;
       }
     }).then((u) => {
-      unlisten = u;
+      if (disposed) u();
+      else unlisten = u;
     });
 
     // Native Tauri v2 window drag-and-drop listener
     let unlistenNativeDragDrop: (() => void) | undefined;
     try {
       getCurrentWebview().onDragDropEvent(async (event) => {
+        if (disposed) return;
         if (event.payload.type === "enter" || event.payload.type === "over") {
           isDragging = true;
         } else if (event.payload.type === "leave") {
@@ -94,34 +98,38 @@
         } else if (event.payload.type === "drop") {
           isDragging = false;
           const paths = event.payload.paths;
+          const chatId = activeChatId;
           if (paths && paths.length > 0) {
             for (const filePath of paths) {
               try {
-                await api.attachFile(filePath, activeChatId);
+                await api.attachFile(filePath, chatId);
               } catch (err: any) {
                 console.error("Failed to upload dropped file via native drag-drop:", err);
-                sendError = typeof err === "string" ? err : err?.message || String(err);
+                if (activeChatId === chatId) sendError = typeof err === "string" ? err : err?.message || String(err);
               }
             }
           }
         }
       }).then((u) => {
-        unlistenNativeDragDrop = u;
+        if (disposed) u();
+        else unlistenNativeDragDrop = u;
       }).catch(console.warn);
     } catch (e) {
       console.warn("Native drag-drop event registration skipped:", e);
     }
 
     return () => {
+      disposed = true;
       unlisten?.();
       unlistenNativeDragDrop?.();
     };
   });
 
   $effect(() => {
-    // Clear previous send error when switching chats
     if (activeChatId) {
       sendError = null;
+      editingMessageId = null;
+      contextMenuState = null;
     }
   });
 
@@ -161,15 +169,17 @@
   }
 
   async function handleSend() {
-    const text = messageInput.trim();
+    const chatId = activeChatId;
+    const draft = messageInput;
+    const text = draft.trim();
     if (!text || isSending) return;
     sendError = null;
     isSending = true;
     try {
       await onSendMessage(text);
-      messageInput = "";
+      if (drafts[chatId] === draft) delete drafts[chatId];
     } catch (err: any) {
-      sendError = typeof err === "string" ? err : err?.message || String(err);
+      if (activeChatId === chatId) sendError = typeof err === "string" ? err : err?.message || String(err);
     } finally {
       isSending = false;
     }
@@ -332,6 +342,8 @@
     e.preventDefault();
     e.stopPropagation();
 
+    const chatId = activeChatId;
+    const draft = messageInput;
     const start = textareaEl?.selectionStart ?? 0;
     const end = textareaEl?.selectionEnd ?? 0;
     const hasSelection = start !== end;
@@ -349,7 +361,8 @@
           } catch (err) {
             console.error("Failed to write to clipboard:", err);
           }
-          messageInput = messageInput.slice(0, start) + messageInput.slice(end);
+          if (chatId !== activeChatId || draft !== messageInput) return;
+          drafts[chatId] = draft.slice(0, start) + draft.slice(end);
           setTimeout(() => {
             textareaEl?.setSelectionRange(start, start);
             textareaEl?.focus();
@@ -377,7 +390,8 @@
           try {
             const clip = await navigator.clipboard.readText();
             if (!clip) return;
-            messageInput = messageInput.slice(0, start) + clip + messageInput.slice(end);
+            if (chatId !== activeChatId || draft !== messageInput) return;
+            drafts[chatId] = draft.slice(0, start) + clip + draft.slice(end);
             setTimeout(() => {
               const newPos = start + clip.length;
               textareaEl?.setSelectionRange(newPos, newPos);
@@ -479,13 +493,13 @@
     }
   });
 
-  async function attachSelectedFile(file: File) {
+  async function attachSelectedFile(file: File, chatId: string) {
     const filePath = (file as any).path as string | undefined;
     try {
       sendError = null;
       let resp;
       if (filePath && filePath.trim().length > 0) {
-        resp = await api.attachFile(filePath, activeChatId);
+        resp = await api.attachFile(filePath, chatId);
       } else {
         if (file.size > 64 * 1024 * 1024) {
           throw new Error("Attachment exceeds the 64 MiB limit for binary uploads");
@@ -494,7 +508,7 @@
         resp = await api.attachFileBytes(
           file.name,
           new Uint8Array(buf),
-          activeChatId
+          chatId
         );
       }
       if (resp?.attachment_hash && isImageAttachment(resp.attachment_name)) {
@@ -508,7 +522,7 @@
       }
     } catch (err: any) {
       console.error("Failed to attach file:", err);
-      sendError = typeof err === "string" ? err : err?.message || String(err);
+      if (activeChatId === chatId) sendError = typeof err === "string" ? err : err?.message || String(err);
     }
   }
 
@@ -553,16 +567,17 @@
     e.preventDefault();
     isDragging = false;
     if (e.dataTransfer?.files?.length) {
-      await attachSelectedFile(e.dataTransfer.files[0]);
+      await attachSelectedFile(e.dataTransfer.files[0], activeChatId);
     }
   }
 
   async function handleAttachButtonClick() {
+    const chatId = activeChatId;
     const input = document.createElement("input");
     input.type = "file";
     input.onchange = async () => {
-      if (input.files?.length) {
-        await attachSelectedFile(input.files[0]);
+      if (input.files?.length && activeChatId === chatId) {
+        await attachSelectedFile(input.files[0], chatId);
       }
     };
     input.click();
@@ -812,7 +827,7 @@
       bind:this={textareaEl}
       class="chat-textarea"
       placeholder={t("chat.messagePlaceholder")}
-      bind:value={messageInput}
+      bind:value={() => messageInput, (value) => drafts[activeChatId] = value}
       oninput={() => { if (sendError) sendError = null; }}
       onkeydown={handleKeydown}
       oncontextmenu={handleInputContextMenu}

@@ -321,19 +321,20 @@
   }
 
   function handleIncomingMessage(msg: Message) {
+    if (msg.chat_id !== activeChatId) {
+      if (msg.sender_id !== profile?.node_id) {
+        unreadCounts = {
+          ...unreadCounts,
+          [msg.chat_id]: (unreadCounts[msg.chat_id] ?? 0) + 1,
+        };
+      }
+      return;
+    }
     const idx = messages.findIndex((m) => m.id === msg.id);
     if (idx !== -1) {
       messages[idx] = msg;
-      messages = [...messages];
-    } else if (msg.chat_id === activeChatId || msg.sender_id === activeChatId) {
-      if (!messages.some((m) => m.id === msg.id)) {
-        messages = [...messages, msg];
-      }
-    } else if (msg.sender_id !== profile?.node_id) {
-      unreadCounts = {
-        ...unreadCounts,
-        [msg.chat_id]: (unreadCounts[msg.chat_id] ?? 0) + 1,
-      };
+    } else {
+      messages = [...messages, msg];
     }
   }
 
@@ -502,7 +503,7 @@
   async function handleSendMessage(content: string) {
     try {
       const sent = await api.sendMessage(activeChatId, content);
-      if (!messages.some((m) => m.id === sent.id)) {
+      if (sent.chat_id === activeChatId && !messages.some((m) => m.id === sent.id)) {
         messages = [...messages, sent];
       }
     } catch (err) {
@@ -617,7 +618,7 @@
               >
                 ☰
               </button>
-              {#if activeChatId !== "lobby" && !activeChatId.startsWith("room_")}
+              {#if activeChatId !== "lobby" && !activeChatId.startsWith("room_") && !activeChatId.startsWith("call_")}
                 {@const currentContact = contacts.find((c) => c.node_id === activeChatId)}
                 <Avatar hash={currentContact?.avatar_path} nickname={currentContact?.nickname || activeChatId} size={32} />
               {/if}
@@ -625,13 +626,13 @@
                 <span class="mobile-chat-title">{getContactName(activeChatId)}</span>
                 {#if activeChatId !== "lobby"}
                   <span class="mobile-chat-sub">
-                    {activeChatId.startsWith("room_") ? t("mobile.meshRoom") : t("mobile.directMessage")}
+                    {activeChatId.startsWith("room_") || activeChatId.startsWith("call_") ? t("mobile.meshRoom") : t("mobile.directMessage")}
                   </span>
                 {/if}
               </div>
             </div>
             <div class="mobile-header-actions">
-              {#if activeChatId !== "lobby" && !activeChatId.startsWith("room_")}
+              {#if activeChatId !== "lobby" && !activeChatId.startsWith("room_") && !activeChatId.startsWith("call_")}
                 <button
                   class="mobile-touch-btn"
                   title={t("mobile.callContact")}

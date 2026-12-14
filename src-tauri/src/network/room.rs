@@ -3625,10 +3625,11 @@ mod tests {
             }
         }).await.expect("host departure should reach the mesh before the heartbeat timeout");
 
-        for (room, router) in rooms {
+        // Shut down independent endpoints together so their drain timeouts don't add up.
+        futures::future::join_all(rooms.into_iter().map(|(room, router)| async move {
             room.close().await;
             router.shutdown().await.unwrap();
-        }
+        })).await;
     }
 
     #[test]

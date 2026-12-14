@@ -30,10 +30,10 @@ Install Node.js 22 (22.12 or later), npm, and Rust stable via rustup.
 
 | Platform | Build dependencies |
 | --- | --- |
-| Windows | Visual Studio C++ Build Tools, CMake, Strawberry Perl and NASM for vendored OpenSSL |
+| Windows | Visual Studio C++ Build Tools, CMake (4.2 or newer for Visual Studio 2026), Strawberry Perl and NASM for vendored OpenSSL |
 | Linux | `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `libdbus-1-dev`, `librsvg2-dev`, `patchelf`, `libasound2-dev`, CMake and a C/C++ toolchain. A Secret Service session is required at runtime. |
 | macOS | Xcode Command Line Tools |
-| Android | JDK 17, Android SDK Platform 34 and Build Tools 34.0.0 as used in CI, and NDK 29.0.14206865 |
+| Android | JDK 17, Android SDK Platform 37.0, Build Tools 36.0.0 and NDK 29.0.14206865 |
 
 ```sh
 git clone https://github.com/bdAkibd/VoxP2P.git
@@ -59,6 +59,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 ```
 
 [CI](.github/workflows/ci.yml) runs frontend and Rust checks. The [desktop release workflow](.github/workflows/release.yml) builds Windows, Linux, and universal macOS bundles. The [Android workflow](.github/workflows/android.yml) produces APK artifacts and signs Android release APKs for `v*` tags when signing secrets are configured.
+
+Use the version in `package.json` for the tag, for example `v0.6.2`. Tauri reads the application version from this file. Keep the Cargo package version and both lockfiles in sync before tagging. See [Android signing](ARCHITECTURE.md#android-signing) for the required repository secrets.
 
 ---
 

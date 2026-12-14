@@ -14,7 +14,6 @@
   import AvatarCropperModal from "./AvatarCropperModal.svelte";
   import Avatar from "./Avatar.svelte";
   import UserManual from "./UserManual.svelte";
-  import { scan, Format, checkPermissions, requestPermissions } from "@tauri-apps/plugin-barcode-scanner";
 
   let {
     currentTheme = $bindable(),
@@ -456,6 +455,7 @@
     }
 
     try {
+      const { scan, Format, checkPermissions, requestPermissions } = await import("@tauri-apps/plugin-barcode-scanner");
       let scannerAvailable = true;
       if (!isAndroid) {
         try {
