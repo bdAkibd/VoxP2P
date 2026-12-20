@@ -14,7 +14,7 @@ use iroh::{EndpointAddr, PublicKey, SecretKey, Signature};
 use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
 use iroh_gossip::proto::TopicId;
 
-use crate::audio::{AudioManager, AudioPacketSender};
+use crate::audio::{AudioManager, AudioPacketSender, TransmitPermit};
 use crate::ipc::events::{HostChangedPayload, EVENT_HOST_CHANGED, EVENT_PEERS_UPDATED};
 use crate::network::node::{NodeAddr, NodeManager};
 use crate::storage::db::Database;
@@ -2052,9 +2052,9 @@ impl RoomManager {
         }
     }
 
-    async fn broadcast_audio(&self, room: &Arc<RoomSession>, seq: u64, opus_data: Vec<u8>) {
+    async fn broadcast_audio(&self, room: &Arc<RoomSession>, seq: u64, opus_data: Vec<u8>, permit: TransmitPermit) {
         let inner = self.inner.read().await;
-        if !inner.current_room.as_ref().is_some_and(|active| Arc::ptr_eq(active, room)) {
+        if !permit.is_valid() || !inner.current_room.as_ref().is_some_and(|active| Arc::ptr_eq(active, room)) {
             return;
         }
 
@@ -2065,6 +2065,9 @@ impl RoomManager {
 
         let conns = self.audio_connections.read().await;
         for (dest_id, bytes) in datagrams {
+            if !permit.is_valid() {
+                break;
+            }
             self.send_audio_datagram(conns.get(&dest_id), bytes);
         }
         drop(conns);
@@ -2457,8 +2460,8 @@ impl RoomManager {
         if let Some(ref am) = inner.audio_manager {
             let (send_frames, mut frames) = tokio::sync::mpsc::channel(4);
             let drops = self.dropped_audio_packets.clone();
-            let packet_sender: AudioPacketSender = Arc::new(move |seq, opus_data| {
-                if send_frames.try_send((seq, opus_data)).is_err() {
+            let packet_sender: AudioPacketSender = Arc::new(move |seq, opus_data, permit| {
+                if send_frames.try_send((seq, opus_data, permit)).is_err() {
                     drops.fetch_add(1, Ordering::Relaxed);
                 }
             });
@@ -2471,8 +2474,8 @@ impl RoomManager {
                         biased;
                         _ = cancel.recv() => break,
                         frame = frames.recv() => {
-                            let Some((seq, opus)) = frame else { break };
-                            manager.broadcast_audio(&room, seq, opus).await;
+                            let Some((seq, opus, permit)) = frame else { break };
+                            manager.broadcast_audio(&room, seq, opus, permit).await;
                         }
                     }
                 }

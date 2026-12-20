@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { Check, Crown, Headphones, Link, MicOff } from "@lucide/svelte";
   import type { RoomState, PeerInfo, UserProfile } from "../types";
   import { api } from "../api";
   import { t } from "../i18n";
   import Avatar from "./Avatar.svelte";
+  import RangeSlider from "./RangeSlider.svelte";
 
   let {
     roomState,
@@ -79,7 +81,7 @@
 <div class="call-view-container">
   {#if !roomState}
     <div class="idle-call-state">
-      <div class="idle-icon">🎙️</div>
+      <div class="idle-icon"><Headphones size={38} aria-hidden="true" /></div>
       <h3>{t("call.noActiveCallTitle")}</h3>
       <p>{t("call.noActiveCallDesc")}</p>
     </div>
@@ -97,6 +99,7 @@
           title={t("call.copyTicketTooltip")}
           onclick={copyRoomTicket}
         >
+          {#if copyTicketFeedback}<Check size={14} aria-hidden="true" />{:else}<Link size={14} aria-hidden="true" />{/if}
           {copyTicketFeedback ? t("call.ticketCopied") : t("call.copyTicket")}
         </button>
         <div class="call-meta-badges">
@@ -129,10 +132,10 @@
               isSpeaking={isSpeaking(peer.node_id)}
             />
             {#if peer.is_host}
-              <div class="host-crown-badge" title={t("call.hostBadge")}>👑</div>
+              <div class="host-crown-badge" title={t("call.hostBadge")}><Crown size={15} aria-hidden="true" /></div>
             {/if}
             {#if peer.is_muted}
-              <div class="muted-badge" title={t("call.mutedBadge")}>🔇</div>
+              <div class="muted-badge" title={t("call.mutedBadge")}><MicOff size={14} aria-hidden="true" /></div>
             {/if}
           </div>
 
@@ -157,6 +160,8 @@
 
 <!-- Right-Click Context Menu -->
 {#if contextMenuPeer}
+  {@const peerId = contextMenuPeer.node_id}
+  {@const volume = peerVolumeMap[peerId] ?? 1}
   <div
     class="peer-context-menu"
     style="top: {contextMenuPos.y}px; left: {contextMenuPos.x}px;"
@@ -168,27 +173,19 @@
     <div class="menu-header">
       <span>{contextMenuPeer.nickname}</span>
       {#if contextMenuPeer.is_host}
-        <span class="crown-mini">👑 {t("common.host")}</span>
+        <span class="crown-mini"><Crown size={13} aria-hidden="true" /> {t("common.host")}</span>
       {/if}
     </div>
 
     <!-- Peer Volume Slider (0 - 200%) -->
     <div class="menu-item-slider">
-      <div class="slider-labels">
-        <span>{t("call.volume")}</span>
-        <span>{Math.round((peerVolumeMap[contextMenuPeer.node_id] ?? 1.0) * 100)}%</span>
-      </div>
-      <input
-        type="range"
-        min="0"
-        max="2"
-        step="0.05"
-        value={peerVolumeMap[contextMenuPeer.node_id] ?? 1.0}
-        oninput={(e) =>
-          updatePeerVolume(
-            contextMenuPeer!.node_id,
-            parseFloat((e.target as HTMLInputElement).value)
-          )}
+      <RangeSlider
+        label={t("call.volume")}
+        min={0} max={2} step={0.05}
+        value={volume}
+        valueText={`${Math.round(volume * 100)}%`}
+        reference={{ value: 1, label: "1×" }}
+        onValueChange={(value) => updatePeerVolume(peerId, value)}
       />
     </div>
 
@@ -198,7 +195,7 @@
         class="menu-btn-action"
         onclick={() => handleTransferHost(contextMenuPeer!.node_id)}
       >
-        {t("call.transferHost")}
+        <Crown size={15} aria-hidden="true" /> {t("call.transferHost")}
       </button>
     {/if}
   </div>
@@ -247,6 +244,8 @@
 
   .call-view-header {
     display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
     justify-content: space-between;
     align-items: center;
     padding: 12px 18px;
@@ -255,6 +254,8 @@
   }
 
   .call-title-wrap {
+    flex: 1 1 195px;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -263,6 +264,7 @@
   .live-dot {
     width: 8px;
     height: 8px;
+    flex-shrink: 0;
     border-radius: 50%;
     background: var(--voice-speaking-ring);
     box-shadow: 0 0 8px var(--voice-speaking-ring);
@@ -272,20 +274,28 @@
     font-weight: 700;
     font-size: 0.95rem;
     color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .peer-count {
     font-size: 0.82rem;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .call-header-right {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 12px;
   }
 
   .share-ticket-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--surface-card);
     border: var(--border-width) solid var(--accent-primary);
     color: var(--text-primary);
@@ -295,9 +305,8 @@
     font-weight: 600;
     border-radius: var(--border-radius);
     cursor: pointer;
-    display: inline-flex;
-    align-items: center;
     justify-content: center;
+    white-space: nowrap;
     transition: all 0.15s ease;
   }
 
@@ -324,6 +333,7 @@
     padding: 4px 8px;
     border-radius: var(--border-radius);
     border: var(--border-width) solid var(--border-color);
+    white-space: nowrap;
   }
 
   .peers-grid {
@@ -449,6 +459,9 @@
   }
 
   .crown-mini {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 0.75rem;
     color: #eab308;
   }
@@ -460,18 +473,10 @@
     padding: 4px 6px;
   }
 
-  .slider-labels {
-    display: flex;
-    justify-content: space-between;
-    font-size: 0.75rem;
-    color: var(--text-muted);
-  }
-
-  .menu-item-slider input[type="range"] {
-    accent-color: var(--accent-primary);
-  }
-
   .menu-btn-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--bg-tertiary);
     color: var(--text-primary);
     border: var(--border-width) solid var(--border-color);

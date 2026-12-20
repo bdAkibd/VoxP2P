@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Check, Clipboard, HeadphoneOff, Headphones, Mic, MicOff, Phone, PhoneOff, Settings, Trash2, UserPlus, Volume2, X } from "@lucide/svelte";
   import type { UserProfile, Contact, RoomState, ContextMenuItem, NodeNetworkStatus } from "../types";
   import { api } from "../api";
   import { t } from "../i18n";
@@ -128,12 +129,12 @@
     const items: ContextMenuItem[] = [
       {
         label: t("sidebar.startCall"),
-        icon: "📞",
+        icon: Phone,
         action: () => onDirectCall(contact.node_id),
       },
       {
         label: t("sidebar.copyUserId"),
-        icon: "📋",
+        icon: Clipboard,
         action: async () => {
           try {
             await navigator.clipboard.writeText(contact.node_id);
@@ -149,7 +150,7 @@
       },
       {
         label: t("sidebar.removeContact"),
-        icon: "🗑️",
+        icon: Trash2,
         danger: true,
         action: () => {
           contactToRemove = contact;
@@ -250,16 +251,13 @@
   <div class="sidebar-header">
     <div class="brand">
       <img src="/app-icon.png" alt="VoxP2P" class="brand-logo" />
-      <div class="brand-text">
-        <span class="brand-title">VoxP2P</span>
-        <span class="brand-sub node-status-line" title={nodeStatusInfo.title}>
-          <span class="status-dot {nodeStatusInfo.tone}"></span>
-          <span>{nodeStatusInfo.label}</span>
-        </span>
-      </div>
+      <span class="brand-sub node-status-line" title={nodeStatusInfo.title}>
+        <span class="status-dot {nodeStatusInfo.tone}"></span>
+        <span>{nodeStatusInfo.label}</span>
+      </span>
     </div>
-    <button class="icon-btn" title={t("sidebar.settingsTooltip")} onclick={onOpenSettings}>
-      ⚙
+    <button class="icon-btn" title={t("sidebar.settingsTooltip")} aria-label={t("sidebar.settingsTooltip")} onclick={onOpenSettings}>
+      <Settings size={19} aria-hidden="true" />
     </button>
   </div>
 
@@ -280,7 +278,7 @@
         }}
       >
         <div class="room-info">
-          <span class="room-icon">🔊</span>
+          <span class="room-icon"><Volume2 size={18} aria-hidden="true" /></span>
           <div class="room-details">
             <span class="room-name">{roomState.room_id.startsWith("call_") ? t("sidebar.directCall") : roomState.room_name || roomState.room_id}</span>
             <span class="room-meta">{roomState.room_id.startsWith("call_") ? t("sidebar.privateCallMeta") : t("sidebar.peersConnected", { count: roomState.peers.length })}</span>
@@ -292,12 +290,13 @@
         <button
           class="leave-btn"
           title={t("sidebar.leaveRoomTooltip")}
+          aria-label={t("sidebar.leaveRoomTooltip")}
           onclick={(e) => {
             e.stopPropagation();
             onLeaveRoom();
           }}
         >
-          ✕
+          <PhoneOff size={16} aria-hidden="true" />
         </button>
       </div>
     {:else}
@@ -320,6 +319,7 @@
     <div class="section-header-row">
       <span class="section-title">{t("sidebar.directContacts", { count: contacts.length })}</span>
       <button class="add-contact-btn" title={t("sidebar.addContact")} onclick={() => (showAddContactModal = true)}>
+        <UserPlus size={14} aria-hidden="true" />
         {t("sidebar.addContact")}
       </button>
     </div>
@@ -364,12 +364,13 @@
             <button
               class="quick-call-btn"
               title={t("sidebar.startCall")}
+              aria-label={t("sidebar.startCall")}
               onclick={(e) => {
                 e.stopPropagation();
                 onDirectCall(contact.node_id);
               }}
             >
-              📞
+              <Phone size={16} aria-hidden="true" />
             </button>
           </div>
         {/each}
@@ -422,7 +423,7 @@
         onclick={copyNodeId}
       >
         <span class="user-id">{formatShortId(profile?.node_id || "")}</span>
-        <span class="copy-icon">{copyFeedback ? "✓" : "📋"}</span>
+        <span class="copy-icon">{#if copyFeedback}<Check size={12} aria-hidden="true" />{:else}<Clipboard size={12} aria-hidden="true" />{/if}</span>
       </button>
     </div>
 
@@ -431,17 +432,21 @@
         class="toggle-btn"
         class:active={isMuted}
         title={isMuted ? t("sidebar.unmuteMic") : t("sidebar.muteMic")}
+        aria-label={t("sidebar.muteMic")}
+        aria-pressed={isMuted}
         onclick={toggleMute}
       >
-        {isMuted ? "🔇" : "🎤"}
+        {#if isMuted}<MicOff size={19} aria-hidden="true" />{:else}<Mic size={19} aria-hidden="true" />{/if}
       </button>
       <button
         class="toggle-btn"
         class:active={isDeafened}
         title={isDeafened ? t("sidebar.undeafenAudio") : t("sidebar.deafenAudio")}
+        aria-label={t("sidebar.deafenAudio")}
+        aria-pressed={isDeafened}
         onclick={toggleDeafen}
       >
-        {isDeafened ? "🔈" : "🎧"}
+        {#if isDeafened}<HeadphoneOff size={19} aria-hidden="true" />{:else}<Headphones size={19} aria-hidden="true" />{/if}
       </button>
     </div>
   </div>
@@ -460,7 +465,7 @@
     <div class="modal-card" role="document">
       <div class="modal-header">
         <h4>{t("sidebar.addContactModalTitle")}</h4>
-        <button class="modal-close-btn" onclick={() => (showAddContactModal = false)}>&times;</button>
+        <button class="modal-close-btn" onclick={() => (showAddContactModal = false)} aria-label={t("common.close")}><X size={18} aria-hidden="true" /></button>
       </div>
       <div class="modal-body">
         <label for="contact-input-id">{t("sidebar.addContactInputLabel")}</label>
@@ -561,19 +566,7 @@
   .brand-logo {
     width: 32px;
     height: 32px;
-    border-radius: var(--border-radius);
     object-fit: cover;
-  }
-
-  .brand-text {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .brand-title {
-    font-weight: 700;
-    font-size: 1rem;
-    color: var(--text-primary);
   }
 
   .brand-sub {
@@ -641,7 +634,9 @@
   }
 
   .room-icon {
-    font-size: 1.1rem;
+    display: flex;
+    color: var(--accent-primary);
+    flex-shrink: 0;
   }
 
   .room-details {
@@ -738,6 +733,9 @@
   }
 
   .add-contact-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     background: transparent;
     border: none;
     color: var(--accent-primary);
@@ -889,6 +887,7 @@
   .quick-call-btn {
     background: transparent;
     border: none;
+    color: var(--text-muted);
     font-size: 1.1rem;
     opacity: 0.75;
     cursor: pointer;

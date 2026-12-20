@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Check, Clipboard, Crown, Save } from "@lucide/svelte";
   import {
     type ThemeConfig,
     PRESET_THEMES,
@@ -9,8 +10,9 @@
     loadSavedThemes,
   } from "../theme";
   import { t } from "../i18n";
+  import RangeSlider from "./RangeSlider.svelte";
 
-  let { currentTheme = $bindable(), onClose }: { currentTheme: ThemeConfig; onClose: () => void } = $props();
+  let { currentTheme = $bindable() }: { currentTheme: ThemeConfig } = $props();
 
   let activeTheme = $state<ThemeConfig>({ ...currentTheme });
   let savedThemes = $state<Record<string, ThemeConfig>>({ ...PRESET_THEMES });
@@ -71,13 +73,7 @@
   }
 </script>
 
-<div class="studio-container">
-  <div class="studio-header">
-    <h3>{t("settings.themeTitle")}</h3>
-    <button class="close-btn" onclick={onClose}>&times;</button>
-  </div>
-
-  <div class="studio-content">
+<div class="studio-content">
     <!-- Presets bar -->
     <div class="section">
       <span class="section-label">{t("settings.presets")}</span>
@@ -105,8 +101,8 @@
               A
             </div>
             <div>
-              <div class="preview-title">Alice (Host) 👑</div>
-              <div class="preview-sub"><span class="status-dot"></span> Online</div>
+              <div class="preview-title">Alice ({t("common.host")}) <Crown size={13} aria-hidden="true" /></div>
+              <div class="preview-sub"><span class="status-dot"></span> {t("common.online")}</div>
             </div>
           </div>
           <p class="preview-text">
@@ -274,35 +270,24 @@
     <div class="section">
       <span class="section-label">Geometry & Borders</span>
       <div class="sliders-row">
-        <label class="slider-item">
-          <div class="slider-header">
-            <span>{t("settings.borderWidth")}</span>
-            <span>{activeTheme.borderWidth}px</span>
-          </div>
-          <input
-            type="range"
-            min="0"
-            max="6"
-            step="1"
+        <div class="slider-item">
+          <RangeSlider
+            label={t("settings.borderWidth")}
+            min={0} max={6} step={1}
             value={activeTheme.borderWidth}
-            oninput={(e) => updateColor("borderWidth", parseInt((e.target as HTMLInputElement).value))}
+            valueText={`${activeTheme.borderWidth}px`}
+            onValueChange={(value) => updateColor("borderWidth", value)}
           />
-        </label>
-
-        <label class="slider-item">
-          <div class="slider-header">
-            <span>{t("settings.borderRadius")}</span>
-            <span>{activeTheme.borderRadius}px</span>
-          </div>
-          <input
-            type="range"
-            min="0"
-            max="24"
-            step="1"
+        </div>
+        <div class="slider-item">
+          <RangeSlider
+            label={t("settings.borderRadius")}
+            min={0} max={24} step={1}
             value={activeTheme.borderRadius}
-            oninput={(e) => updateColor("borderRadius", parseInt((e.target as HTMLInputElement).value))}
+            valueText={`${activeTheme.borderRadius}px`}
+            onValueChange={(value) => updateColor("borderRadius", value)}
           />
-        </label>
+        </div>
       </div>
     </div>
 
@@ -318,7 +303,8 @@
           bind:value={activeTheme.name}
         />
         <button class="btn-save" onclick={handleSaveTheme}>
-          {saveFeedback ? "✓ " + t("settings.savedNotice") : t("settings.saveTheme")}
+          {#if saveFeedback}<Check size={16} aria-hidden="true" />{:else}<Save size={16} aria-hidden="true" />{/if}
+          {saveFeedback ? t("settings.savedNotice") : t("settings.saveTheme")}
         </button>
       </div>
     </div>
@@ -328,7 +314,8 @@
       <label class="section-label" for="theme-import-textarea-id">Export / Import Theme String</label>
       <div class="import-export-row">
         <button class="btn-secondary" onclick={handleExport}>
-          {copyFeedback ? "✓ " + t("common.copied") : t("settings.exportTheme")}
+          {#if copyFeedback}<Check size={16} aria-hidden="true" />{:else}<Clipboard size={16} aria-hidden="true" />{/if}
+          {copyFeedback ? t("common.copied") : t("settings.exportTheme")}
         </button>
       </div>
 
@@ -345,50 +332,10 @@
         <button class="btn-accent" onclick={handleImport}>{t("settings.applyImport")}</button>
       </div>
     </div>
-  </div>
 </div>
 
 <style>
-  .studio-container {
-    display: flex;
-    flex-direction: column;
-    max-height: 85vh;
-    color: var(--text-primary);
-    background-color: var(--bg-primary);
-    border-radius: var(--border-radius);
-    border: var(--border-width) solid var(--border-color);
-  }
-
-  .studio-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 16px 20px;
-    border-bottom: var(--border-width) solid var(--border-color);
-  }
-
-  .studio-header h3 {
-    margin: 0;
-    font-size: 1.15rem;
-    font-weight: 600;
-  }
-
-  .close-btn {
-    background: transparent;
-    border: none;
-    font-size: 1.5rem;
-    color: var(--text-muted);
-    cursor: pointer;
-    line-height: 1;
-  }
-
-  .close-btn:hover {
-    color: var(--text-primary);
-  }
-
   .studio-content {
-    padding: 20px;
-    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 20px;
@@ -485,6 +432,9 @@
   }
 
   .preview-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     font-weight: 600;
     font-size: 0.95rem;
     color: var(--text-primary);
@@ -585,17 +535,6 @@
     border: var(--border-width) solid var(--border-color);
   }
 
-  .slider-header {
-    display: flex;
-    justify-content: space-between;
-    font-size: 0.82rem;
-    color: var(--text-muted);
-  }
-
-  .slider-item input[type="range"] {
-    accent-color: var(--accent-primary);
-  }
-
   .save-row {
     display: flex;
     gap: 10px;
@@ -667,6 +606,9 @@
   }
 
   .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--bg-secondary);
     color: var(--text-primary);
     border: var(--border-width) solid var(--border-color);
@@ -681,6 +623,9 @@
   }
 
   .btn-save {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--accent-primary);
     color: #ffffff;
     border: none;

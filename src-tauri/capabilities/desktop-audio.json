@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-audio",
+  "description": "Desktop audio shortcuts for the main window",
+  "platforms": ["linux", "macOS", "windows"],
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-audio-shortcuts",
+    "allow-set-audio-shortcut",
+    "allow-set-audio-shortcut-capture",
+    "allow-set-audio-activation-mode"
+  ]
+}

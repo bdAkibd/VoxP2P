@@ -249,11 +249,7 @@ pub fn set_mute(
     audio_manager: State<'_, Arc<AudioManager>>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    audio_manager.set_mute(muted);
-    #[cfg(desktop)]
-    crate::refresh_tray_labels(&app);
-    #[cfg(not(desktop))]
-    let _ = app;
+    crate::apply_muted(&app, &audio_manager, muted);
     Ok(())
 }
 
@@ -261,8 +257,9 @@ pub fn set_mute(
 pub fn set_deafen(
     deafened: bool,
     audio_manager: State<'_, Arc<AudioManager>>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
-    audio_manager.set_deafen(deafened);
+    crate::apply_deafened(&app, &audio_manager, deafened);
     Ok(())
 }
 

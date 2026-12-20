@@ -154,7 +154,6 @@ export interface TranslationSchema {
     tabLanguage: string;
     tabGuide: string;
     // Account
-    accountTitle: string;
     accountDesc: string;
     changeAvatar: string;
     removeAvatar: string;
@@ -166,7 +165,28 @@ export interface TranslationSchema {
     saveProfile: string;
     profileSaved: string;
     // Audio
-    audioTitle: string;
+    audioDevices: string;
+    audioLevels: string;
+    audioShortcuts: string;
+    audioActivationMode: string;
+    voiceActivation: string;
+    pushToTalk: string;
+    pushToTalkNeedsKey: string;
+    pushToTalkKeyHint: string;
+    shortcutLoadFailed: string;
+    shortcutMicrophone: string;
+    shortcutHeadphones: string;
+    shortcutBackground: string;
+    shortcutUnassigned: string;
+    shortcutPressKeys: string;
+    shortcutChange: string;
+    shortcutSave: string;
+    shortcutClear: string;
+    shortcutInactive: string;
+    shortcutInvalid: string;
+    shortcutInUse: string;
+    shortcutSaveFailed: string;
+    shortcutUnavailable: string;
     audioDesc: string;
     inputDevice: string;
     outputDevice: string;
@@ -181,6 +201,8 @@ export interface TranslationSchema {
     rnnoiseActive: string;
     rnnoiseOff: string;
     vadThreshold: string;
+    voiceActive: string;
+    voiceInactive: string;
     vadDesc: string;
     // Network
     p2pStatusTitle: string;
@@ -189,7 +211,6 @@ export interface TranslationSchema {
     cryptoEngine: string;
     voiceEngine: string;
     // Theme Studio
-    themeTitle: string;
     presets: string;
     livePreview: string;
     previewGreeting: string;
@@ -238,7 +259,6 @@ export interface TranslationSchema {
     importSync: string;
     syncSuccess: string;
     // Language
-    languageTitle: string;
     languageDesc: string;
     currentLangBadge: string;
     technicalTermsNotice: string;

@@ -1,4 +1,6 @@
 pub mod audio;
+#[cfg(desktop)]
+mod audio_shortcuts;
 mod diagnostics;
 mod native_language;
 pub mod ipc;
@@ -33,12 +35,23 @@ fn refresh_tray_labels(app: &tauri::AppHandle) {
     }
 }
 
+fn apply_muted(app: &tauri::AppHandle, audio: &AudioManager, muted: bool) {
+    audio.set_mute(muted);
+    #[cfg(desktop)]
+    refresh_tray_labels(app);
+    let _ = app.emit(ipc::events::EVENT_MUTE_TOGGLED, muted);
+}
+
+fn apply_deafened(app: &tauri::AppHandle, audio: &AudioManager, deafened: bool) {
+    audio.set_deafen(deafened);
+    let _ = app.emit(ipc::events::EVENT_DEAFEN_TOGGLED, deafened);
+}
+
 #[cfg(desktop)]
 fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton};
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::Manager;
-    use tauri::Emitter;
 
     let language = app.state::<NativeLanguage>().current();
     let labels = native_language::tray_labels(language.as_deref());
@@ -68,11 +81,7 @@ fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
                 }
                 "toggle_mute" => {
                     if let Some(audio_manager) = app.try_state::<Arc<AudioManager>>() {
-                        let is_muted = audio_manager.is_muted();
-                        let next_mute = !is_muted;
-                        audio_manager.set_mute(next_mute);
-                        refresh_tray_labels(app);
-                        let _ = app.emit(crate::ipc::events::EVENT_MUTE_TOGGLED, next_mute);
+                        apply_muted(app, &audio_manager, !audio_manager.is_muted());
                     }
                 }
                 "disconnect_call" => {
@@ -111,7 +120,7 @@ fn setup_system_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
 }
 
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use audio::AudioManager;
 use native_language::NativeLanguage;
 use ipc::commands::{
@@ -232,6 +241,11 @@ pub fn run() {
             let result = setup_application(app).and_then(|()| {
                 #[cfg(desktop)]
                 {
+                    if let Err(error) = app.handle().plugin(tauri_plugin_global_shortcut::Builder::new().build()) {
+                        tracing::warn!(%error, "Global audio shortcuts are unavailable");
+                    } else {
+                        audio_shortcuts::start(app.handle());
+                    }
                     for window in &windows {
                         tauri::WebviewWindowBuilder::from_config(app, window)
                             .and_then(|builder| builder.build())
@@ -295,6 +309,14 @@ pub fn run() {
             get_avatar,
             get_app_settings,
             set_app_setting,
+            #[cfg(desktop)]
+            audio_shortcuts::get_audio_shortcuts,
+            #[cfg(desktop)]
+            audio_shortcuts::set_audio_shortcut,
+            #[cfg(desktop)]
+            audio_shortcuts::set_audio_shortcut_capture,
+            #[cfg(desktop)]
+            audio_shortcuts::set_audio_activation_mode,
             edit_message,
             delete_message,
             delete_contact,
@@ -369,6 +391,12 @@ fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
     );
 
     let audio_manager = AudioManager::new(db.clone(), Some(app.handle().clone()));
+    #[cfg(desktop)]
+    if let Ok(Some(mode)) = db.get_setting(audio_shortcuts::MODE_SETTING)
+        && let Some(mode) = audio::ActivationMode::from_setting(&mode)
+    {
+        audio_manager.set_activation_mode(mode);
+    }
     let ft_manager = FileTransferManager::with_callbacks(
         db.clone(),
         app_data_dir.clone(),
@@ -483,6 +511,8 @@ fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
     app.manage(node_manager);
     app.manage(room_manager);
     app.manage(audio_manager);
+    #[cfg(desktop)]
+    app.manage(audio_shortcuts::AudioShortcuts::default());
     app.manage(ft_manager);
     app.manage(sync_manager);
     Ok(())

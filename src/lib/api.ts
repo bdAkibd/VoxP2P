@@ -7,6 +7,9 @@ import type {
   RoomState,
   Message,
   AudioDevicesResponse,
+  AudioShortcutAction,
+  AudioShortcutStatus,
+  AudioActivationMode,
   ChatMessagePayload,
   TransferProgressPayload,
   HostChangedPayload,
@@ -83,6 +86,26 @@ export const api = {
 
   async setDeafen(deafened: boolean): Promise<void> {
     return await invoke("set_deafen", { deafened });
+  },
+
+  getAudioShortcuts(): Promise<AudioShortcutStatus> {
+    return invoke("get_audio_shortcuts");
+  },
+
+  setAudioShortcut(action: AudioShortcutAction, accelerator: string | null): Promise<AudioShortcutStatus> {
+    return invoke("set_audio_shortcut", { action, accelerator });
+  },
+
+  setAudioActivationMode(mode: AudioActivationMode): Promise<AudioShortcutStatus> {
+    return invoke("set_audio_activation_mode", { mode });
+  },
+
+  setAudioShortcutCapture(active: boolean): Promise<void> {
+    return invoke("set_audio_shortcut_capture", { active });
+  },
+
+  onAudioShortcutCaptured(callback: (accelerator: string) => void): Promise<UnlistenFn> {
+    return listen<string>(EVENTS.audioShortcutCaptured, (event) => callback(event.payload));
   },
 
   async setPeerVolume(nodeId: string, volume: number): Promise<void> {
@@ -462,6 +485,12 @@ export const api = {
 
   onMuteToggled(callback: (isMuted: boolean) => void): Promise<UnlistenFn> {
     return listen<boolean>(EVENTS.muteToggled, (event) => {
+      callback(event.payload);
+    });
+  },
+
+  onDeafenToggled(callback: (isDeafened: boolean) => void): Promise<UnlistenFn> {
+    return listen<boolean>(EVENTS.deafenToggled, (event) => {
       callback(event.payload);
     });
   },

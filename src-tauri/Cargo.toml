@@ -1,6 +1,6 @@
 [package]
 name = "voxp2p"
-version = "0.6.2"
+version = "0.6.4"
 description = "100% serverless P2P voice & text chat application"
 authors = ["VoxP2P Contributors"]
 edition = "2024"
@@ -54,6 +54,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 rfd = { version = "0.17", default-features = false }
+tauri-plugin-global-shortcut = "2"
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"

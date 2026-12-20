@@ -23,7 +23,7 @@
 
     <application
         android:label="VoxP2P"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/voxp2p_launcher"
         android:theme="@style/Theme.VoxP2P"
         android:usesCleartextTraffic="false"
         android:allowBackup="false"

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { Check, CheckCheck, Clipboard, ClipboardPaste, Clock, Download, FileText, FolderOpen, Forward, MessageCircle, Palette, Paperclip, Pencil, Phone, Scissors, Send, Trash2, TriangleAlert, X } from "@lucide/svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import type { Message, UserProfile, TransferProgressPayload, Contact, ContextMenuItem } from "../types";
@@ -251,7 +252,7 @@
     if (msg.content) {
       items.push({
         label: t("chat.copyText"),
-        icon: "📋",
+        icon: Clipboard,
         action: async () => {
           try {
             await navigator.clipboard.writeText(msg.content);
@@ -265,7 +266,7 @@
     // 2. Forward to Contact...
     items.push({
       label: t("chat.forwardToContact"),
-      icon: "↗️",
+      icon: Forward,
       action: () => {
         forwardingMessage = msg;
         forwardFeedback = null;
@@ -276,7 +277,7 @@
     if (isMe && !msg.attachment_hash) {
       items.push({
         label: t("chat.editMessage"),
-        icon: "✏️",
+        icon: Pencil,
         action: () => {
           editingMessageId = msg.id;
           editingContent = msg.content;
@@ -294,7 +295,7 @@
     if (!isMe) {
       items.push({
         label: t("chat.deleteMessage"),
-        icon: "🗑️",
+        icon: Trash2,
         danger: true,
         action: async () => {
           try {
@@ -307,7 +308,7 @@
     } else {
       items.push({
         label: t("chat.deleteForMe"),
-        icon: "🗑️",
+        icon: Trash2,
         danger: true,
         action: async () => {
           try {
@@ -319,7 +320,7 @@
       });
       items.push({
         label: t("chat.deleteForEveryone"),
-        icon: "💥",
+        icon: Trash2,
         danger: true,
         action: async () => {
           try {
@@ -351,7 +352,7 @@
     const items: ContextMenuItem[] = [
       {
         label: t("chat.cut"),
-        icon: "✂️",
+        icon: Scissors,
         disabled: !hasSelection,
         action: async () => {
           if (!hasSelection || !textareaEl) return;
@@ -371,7 +372,7 @@
       },
       {
         label: t("common.copy"),
-        icon: "📋",
+        icon: Clipboard,
         disabled: !hasSelection,
         action: async () => {
           if (!hasSelection) return;
@@ -385,7 +386,7 @@
       },
       {
         label: t("chat.paste"),
-        icon: "📥",
+        icon: ClipboardPaste,
         action: async () => {
           try {
             const clip = await navigator.clipboard.readText();
@@ -601,7 +602,7 @@
   {#if isDragging}
     <div class="drag-overlay">
       <div class="drag-box">
-        <span class="drag-icon">📁</span>
+        <span class="drag-icon"><FolderOpen size={42} aria-hidden="true" /></span>
         <span class="drag-title">{t("chat.dropFilesTitle")}</span>
         <span class="drag-desc">{t("chat.dropFilesDesc")}</span>
       </div>
@@ -611,7 +612,7 @@
   <!-- Header -->
   <div class="chat-header">
     <div class="chat-title-row">
-      <span class="chat-hash-icon">💬</span>
+      <span class="chat-hash-icon"><MessageCircle size={20} aria-hidden="true" /></span>
       <span class="chat-title">
         {roomName || activeChatId.startsWith("room_") || activeChatId.length < 32
           ? t("chat.roomPrefix", { name: roomName || activeChatId })
@@ -625,6 +626,7 @@
           title={t("chat.callActionTitle")}
           onclick={() => onDirectCall?.(activeChatId)}
         >
+          <Phone size={15} aria-hidden="true" />
           {t("chat.callAction")}
         </button>
       {/if}
@@ -641,7 +643,7 @@
     {/if}
     {#if messages.length === 0}
       <div class="empty-chat">
-        <span class="empty-icon">🗨️</span>
+        <span class="empty-icon"><MessageCircle size={32} aria-hidden="true" /></span>
         <p>{t("chat.emptyChatDesc")}</p>
       </div>
     {:else}
@@ -681,8 +683,8 @@
                 {new Date(msg.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
               </span>
               {#if msg.sender_id === profile?.node_id}
-                <span class="message-status" title={msg.delivered ? t("chat.statusDelivered") : t("chat.statusQueued")}>
-                  {msg.delivered ? "✓✓" : "🕒"}
+                <span class="message-status" role="img" aria-label={msg.delivered ? t("chat.statusDelivered") : t("chat.statusQueued")} title={msg.delivered ? t("chat.statusDelivered") : t("chat.statusQueued")}>
+                  {#if msg.delivered}<CheckCheck size={14} aria-hidden="true" />{:else}<Clock size={13} aria-hidden="true" />{/if}
                 </span>
               {/if}
             </div>
@@ -728,7 +730,7 @@
             {#if detectedTheme}
               <div class="theme-detected-card">
                 <div class="theme-preview-chip" style="background: {detectedTheme.bgPrimary}; border: 1px solid {detectedTheme.accentPrimary};">
-                  <span style="color: {detectedTheme.textPrimary};">🎨 {detectedTheme.name}</span>
+                  <span style="color: {detectedTheme.textPrimary};"><Palette size={15} aria-hidden="true" /> {detectedTheme.name}</span>
                 </div>
                 <button class="apply-theme-btn" onclick={() => applyThemeFromMessage(detectedTheme!)}>
                   {t("chat.applyTheme")}
@@ -740,7 +742,7 @@
             {#if callTicket}
               <div class="call-invite-banner">
                 <div class="invite-info">
-                  <span class="invite-icon">📞</span>
+                  <span class="invite-icon"><Phone size={22} aria-hidden="true" /></span>
                   <div class="invite-text-wrap">
                     <span class="invite-title">{t("chat.callInvitation")}</span>
                     <span class="invite-sub">{t("chat.roomInvitationLabel")}</span>
@@ -770,7 +772,7 @@
                 {/if}
 
                 <div class="file-card">
-                  <div class="file-icon">📄</div>
+                  <div class="file-icon"><FileText size={23} aria-hidden="true" /></div>
                   <div class="file-info">
                     <span class="file-name">{msg.content
                       ? msg.attachment_name || t("chat.attachmentFallback")
@@ -792,6 +794,7 @@
                       title={savedPaths[msg.attachment_hash] || undefined}
                       onclick={() => handleDownload(msg)}
                     >
+                      {#if downloadedHashes[msg.attachment_hash]}<Check size={15} aria-hidden="true" />{:else}<Download size={15} aria-hidden="true" />{/if}
                       {downloadedHashes[msg.attachment_hash] ? t("chat.downloaded") : t("chat.download")}
                     </button>
                   {/if}
@@ -806,22 +809,22 @@
 
   {#if sendError}
     <div class="send-error-banner" role="alert">
-      <span class="send-error-text">⚠️ {sendError}</span>
+      <span class="send-error-text"><TriangleAlert size={16} aria-hidden="true" /> {sendError}</span>
       <button
         type="button"
         class="send-error-dismiss"
         onclick={() => (sendError = null)}
         aria-label={t("common.dismiss")}
       >
-        &times;
+        <X size={16} aria-hidden="true" />
       </button>
     </div>
   {/if}
 
   <!-- Input Bar -->
   <div class="chat-input-area">
-    <button class="attach-btn" title={t("chat.attachFileTooltip")} onclick={handleAttachButtonClick}>
-      📎
+    <button class="attach-btn" title={t("chat.attachFileTooltip")} aria-label={t("chat.attachFileTooltip")} onclick={handleAttachButtonClick}>
+      <Paperclip size={20} aria-hidden="true" />
     </button>
     <textarea
       bind:this={textareaEl}
@@ -833,8 +836,8 @@
       oncontextmenu={handleInputContextMenu}
       rows="1"
     ></textarea>
-    <button class="send-btn" title={t("chat.sendButton")} onclick={handleSend} disabled={!messageInput.trim() || isSending}>
-      ➤
+    <button class="send-btn" title={t("chat.sendButton")} aria-label={t("chat.sendButton")} onclick={handleSend} disabled={!messageInput.trim() || isSending}>
+      <Send size={18} aria-hidden="true" />
     </button>
   </div>
 </div>
@@ -865,7 +868,7 @@
     >
       <div class="forward-modal-header">
         <h4>{t("chat.forwardModalTitle")}</h4>
-        <button class="forward-close-btn" onclick={() => (forwardingMessage = null)} aria-label={t("common.close")}>&times;</button>
+        <button class="forward-close-btn" onclick={() => (forwardingMessage = null)} aria-label={t("common.close")}><X size={18} aria-hidden="true" /></button>
       </div>
 
       <div class="forward-message-preview">
@@ -1022,6 +1025,9 @@
   }
 
   .direct-call-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--bg-tertiary);
     border: var(--border-width) solid var(--border-color);
     color: var(--text-primary);
@@ -1494,7 +1500,9 @@
   }
 
   .file-icon {
-    font-size: 1.3rem;
+    color: var(--accent-primary);
+    display: flex;
+    flex-shrink: 0;
   }
 
   .file-info {
@@ -1520,6 +1528,9 @@
   }
 
   .download-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--bg-tertiary);
     border: var(--border-width) solid var(--border-color);
     color: var(--text-primary);

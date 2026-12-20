@@ -1,7 +1,11 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
+  import { prefersReducedMotion } from "svelte/motion";
+  import { MediaQuery } from "svelte/reactivity";
+  import { BookOpen, Camera, Check, Clipboard, KeyRound, Languages, Mic, Network, Palette, QrCode, TriangleAlert, Trash2, UserRound, X } from "@lucide/svelte";
   import type {
     AudioDeviceInfo,
+    AudioActivationMode,
     DeviceSyncTicketPayload,
     DeviceSyncImportResult,
     SyncHostCompletedPayload,
@@ -14,6 +18,23 @@
   import AvatarCropperModal from "./AvatarCropperModal.svelte";
   import Avatar from "./Avatar.svelte";
   import UserManual from "./UserManual.svelte";
+  import RangeSlider from "./RangeSlider.svelte";
+  import AudioShortcuts from "./AudioShortcuts.svelte";
+
+  const tabs = [
+    { id: "account", label: "settings.tabAccount", icon: UserRound },
+    { id: "audio", label: "settings.tabAudio", icon: Mic },
+    { id: "network", label: "settings.tabNetwork", icon: Network },
+    { id: "theme", label: "settings.tabTheme", icon: Palette },
+    { id: "sync", label: "settings.tabSync", icon: QrCode },
+    { id: "language", label: "settings.tabLanguage", icon: Languages },
+    { id: "guide", label: "settings.tabGuide", icon: BookOpen },
+  ] as const;
+  type SettingsTab = typeof tabs[number]["id"];
+  const settingsId = $props.id();
+  const compact = new MediaQuery("(max-width: 768px)");
+  const referenceLevel = { value: 1, label: "1×" };
+  const desktopShortcuts = typeof navigator !== "undefined" && !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
   let {
     currentTheme = $bindable(),
@@ -23,19 +44,51 @@
     onSyncCompleted,
   }: {
     currentTheme: ThemeConfig;
-    initialTab?: "account" | "audio" | "network" | "theme" | "sync" | "language" | "guide";
+    initialTab?: SettingsTab;
     dmRequests?: string[];
     onClose: () => void;
     onSyncCompleted?: () => void;
   } = $props();
 
-  let activeTab = $state<"account" | "audio" | "network" | "theme" | "sync" | "language" | "guide">("account");
+  let activeTab = $state<SettingsTab>("account");
+  const activeTabIndex = $derived(tabs.findIndex(({ id }) => id === activeTab));
+  const activeTabLabel = $derived(t(tabs[activeTabIndex].label));
+  const ActiveTabIcon = $derived(tabs[activeTabIndex].icon);
+  let scrollArea = $state<HTMLDivElement>();
+  let tabPanel = $state<HTMLDivElement>();
+  let themeVisited = $state(false);
 
   $effect(() => {
     if (initialTab) {
       activeTab = initialTab;
     }
   });
+
+  $effect(() => {
+    if (activeTab === "theme") themeVisited = true;
+    scrollArea?.scrollTo(0, 0);
+    if (prefersReducedMotion.current) return;
+    const animation = tabPanel?.animate(
+      [{ opacity: 0.55, transform: "translateY(5px)" }, { opacity: 1, transform: "translateY(0)" }],
+      { duration: 165, easing: "ease-out" },
+    );
+    return () => animation?.cancel();
+  });
+
+  function navigateTabs(event: KeyboardEvent, index: number) {
+    const previous = compact.current ? "ArrowLeft" : "ArrowUp";
+    const next = compact.current ? "ArrowRight" : "ArrowDown";
+    let destination: number;
+    if (event.key === previous) destination = (index + tabs.length - 1) % tabs.length;
+    else if (event.key === next) destination = (index + 1) % tabs.length;
+    else if (event.key === "Home") destination = 0;
+    else if (event.key === "End") destination = tabs.length - 1;
+    else return;
+
+    event.preventDefault();
+    activeTab = tabs[destination].id;
+    document.getElementById(`${settingsId}-tab-${activeTab}`)?.focus();
+  }
 
   // Account State
   let profile = $state<UserProfile | null>(null);
@@ -185,6 +238,7 @@
   let micGain = $state<number>(1.0);
   let masterVolume = $state<number>(1.0);
   let rnnoiseEnabled = $state<boolean>(true);
+  let activationMode = $state<AudioActivationMode>("voice_activation");
 
   // Mic Test & VAD State
   let isTestingMic = $state<boolean>(false);
@@ -269,6 +323,14 @@
   let unlistenSyncHost: (() => void) | undefined;
 
   onMount(() => {
+    const opener = document.activeElement;
+    document.getElementById(`${settingsId}-tab-${initialTab}`)?.focus();
+    return () => {
+      if (opener instanceof HTMLElement) opener.focus();
+    };
+  });
+
+  onMount(() => {
     loadProfile();
 
     loadPersistedSettings().finally(() => {
@@ -317,25 +379,22 @@
 
   // Dedicated effect for audio meter in the audio tab
   $effect(() => {
+    if (activeTab !== "audio") return;
+    let disposed = false;
     let unlistenLocalLevel: (() => void) | undefined;
 
-    if (activeTab === "audio") {
-      api.setMeterActive(true).catch(console.error);
-      api.onLocalInputLevel((payload) => {
-        localInputLevel = payload;
-        smoothedPercent = payload.percent;
-      }).then((u) => {
-        unlistenLocalLevel = u;
-      });
-    } else {
-      if (isTestingMic) {
-        isTestingMic = false;
-        api.setMicTest(false).catch(console.error);
-      }
-      api.setMeterActive(false).catch(console.error);
-    }
+    api.setMeterActive(true).catch(console.error);
+    api.onLocalInputLevel((payload) => {
+      if (disposed) return;
+      localInputLevel = payload;
+      smoothedPercent = payload.percent;
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenLocalLevel = unlisten;
+    }).catch(console.error);
 
     return () => {
+      disposed = true;
       unlistenLocalLevel?.();
       if (isTestingMic) {
         isTestingMic = false;
@@ -661,18 +720,6 @@
     await api.setAppSetting("rnnoise_enabled", rnnoiseEnabled ? "true" : "false");
   }
 
-  function getActiveTabTitle(tab: typeof activeTab): string {
-    switch (tab) {
-      case "account": return t("settings.tabAccount");
-      case "audio": return t("settings.tabAudio");
-      case "network": return t("settings.tabNetwork");
-      case "theme": return t("settings.tabTheme");
-      case "sync": return t("settings.tabSync");
-      case "language": return t("settings.tabLanguage");
-      case "guide": return t("settings.tabGuide");
-      default: return t("settings.title");
-    }
-  }
 </script>
 
 <div
@@ -681,6 +728,7 @@
   onkeydown={(e) => e.key === "Escape" && handleModalClose()}
   role="dialog"
   aria-modal="true"
+  aria-label={t("settings.title")}
   tabindex="-1"
 >
   <div class="settings-dialog" role="document">
@@ -689,98 +737,68 @@
       <div class="settings-nav-header">
         <span class="settings-nav-title">{t("settings.title")}</span>
       </div>
-      <div class="nav-tabs-list" role="tablist">
-        <button
-          class="nav-tab-btn"
-          class:active={activeTab === "account"}
-          onclick={() => (activeTab = "account")}
-          role="tab"
-          aria-selected={activeTab === "account"}
+      <div class="nav-tabs-list">
+        <div
+          class="nav-tab-rail"
+          role="tablist"
+          aria-label={t("settings.title")}
+          aria-orientation={compact.current ? "horizontal" : "vertical"}
+          style:--active-index={activeTabIndex}
         >
-          {t("settings.tabAccount")}
-        </button>
-        <button
-          class="nav-tab-btn"
-          class:active={activeTab === "audio"}
-          onclick={() => (activeTab = "audio")}
-          role="tab"
-          aria-selected={activeTab === "audio"}
-        >
-          {t("settings.tabAudio")}
-        </button>
-        <button
-          class="nav-tab-btn"
-          class:active={activeTab === "network"}
-          onclick={() => (activeTab = "network")}
-          role="tab"
-          aria-selected={activeTab === "network"}
-        >
-          {t("settings.tabNetwork")}
-        </button>
-        <button
-          class="nav-tab-btn"
-          class:active={activeTab === "theme"}
-          onclick={() => (activeTab = "theme")}
-          role="tab"
-          aria-selected={activeTab === "theme"}
-        >
-          {t("settings.tabTheme")}
-        </button>
-        <button
-          class="nav-tab-btn"
-          class:active={activeTab === "sync"}
-          onclick={() => (activeTab = "sync")}
-          role="tab"
-          aria-selected={activeTab === "sync"}
-        >
-          {t("settings.tabSync")}
-        </button>
-        <button
-          class="nav-tab-btn"
-          class:active={activeTab === "language"}
-          onclick={() => (activeTab = "language")}
-          role="tab"
-          aria-selected={activeTab === "language"}
-        >
-          {t("settings.tabLanguage")}
-        </button>
-        <button
-          class="nav-tab-btn"
-          class:active={activeTab === "guide"}
-          onclick={() => (activeTab = "guide")}
-          role="tab"
-          aria-selected={activeTab === "guide"}
-        >
-          {t("settings.tabGuide")}
-        </button>
+          <div class="nav-tab-indicator" aria-hidden="true"></div>
+          {#each tabs as tab, index (tab.id)}
+            <button
+              id={`${settingsId}-tab-${tab.id}`}
+              type="button"
+              class="nav-tab-btn"
+              class:active={activeTab === tab.id}
+              onclick={() => (activeTab = tab.id)}
+              onkeydown={(event) => navigateTabs(event, index)}
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              aria-controls={`${settingsId}-panel`}
+              tabindex={activeTab === tab.id ? 0 : -1}
+            >
+              <tab.icon size={17} aria-hidden="true" />
+              <span>{t(tab.label)}</span>
+            </button>
+          {/each}
+        </div>
       </div>
     </aside>
 
     <!-- Right Main Content Column -->
     <main class="settings-main">
       <div class="settings-main-header">
-        <h3 class="active-tab-title">{getActiveTabTitle(activeTab)}</h3>
+        <h3 class="active-tab-title"><ActiveTabIcon size={20} aria-hidden="true" /> {activeTabLabel}</h3>
         <button
           class="dialog-close-btn"
           onclick={handleModalClose}
           aria-label={t("common.close") || "Close"}
           title={t("common.close") || "Close"}
         >
-          &times;
+          <X size={20} aria-hidden="true" />
         </button>
       </div>
 
-      <div class="settings-content-body">
+      <div class="settings-content-body" bind:this={scrollArea}>
+        <div
+          class="settings-tab-panel"
+          bind:this={tabPanel}
+          id={`${settingsId}-panel`}
+          role="tabpanel"
+          aria-labelledby={`${settingsId}-tab-${activeTab}`}
+          tabindex="0"
+        >
       {#if activeTab === "account"}
         <div class="settings-group">
-          <h4>{t("settings.accountTitle")}</h4>
           <p class="section-desc">
             {t("settings.accountDesc")}
           </p>
 
           {#if profileError}
             <div class="alert-error">
-              ⚠️ {profileError}
+              <TriangleAlert size={16} aria-hidden="true" /> {profileError}
             </div>
           {/if}
 
@@ -804,7 +822,7 @@
               </div>
               <!-- Hover Overlay (Change Avatar) -->
               <div class="avatar-hover-overlay">
-                <span class="overlay-icon">📷</span>
+                <span class="overlay-icon"><Camera size={22} aria-hidden="true" /></span>
                 <span class="overlay-text">{t("settings.changeAvatar")}</span>
               </div>
             </div>
@@ -825,11 +843,11 @@
               </div>
               <div class="avatar-btn-row">
                 <button class="btn-secondary-action" onclick={handleAvatarClick}>
-                  📷 {t("settings.changeAvatar")}
+                  <Camera size={15} aria-hidden="true" /> {t("settings.changeAvatar")}
                 </button>
                 {#if avatarDataUrl || profile?.avatar_hash}
                   <button class="btn-danger-action" onclick={handleRemoveAvatar}>
-                    🗑️ {t("settings.removeAvatar")}
+                    <Trash2 size={15} aria-hidden="true" /> {t("settings.removeAvatar")}
                   </button>
                 {/if}
               </div>
@@ -857,7 +875,7 @@
                 {#if isSavingProfile}
                   {t("common.loading")}
                 {:else if profileSaveSuccess}
-                  ✓ {t("settings.profileSaved")}
+                  <Check size={15} aria-hidden="true" /> {t("settings.profileSaved")}
                 {:else}
                   {t("settings.saveProfile")}
                 {/if}
@@ -872,7 +890,7 @@
           <div class="setting-item">
             <label for="profile-node-id-val">{t("settings.nodeIdLabel")}</label>
             <div class="node-id-badge-card">
-              <div class="node-id-key-icon">🔑</div>
+              <div class="node-id-key-icon"><KeyRound size={20} aria-hidden="true" /></div>
               <div class="node-id-text-wrap">
                 <code class="node-id-code" id="profile-node-id-val">{profile?.node_id || t("common.loading")}</code>
                 <span class="node-id-caption">{t("settings.nodeIdDesc")}</span>
@@ -883,9 +901,9 @@
                 title={t("settings.copyNodeId")}
               >
                 {#if copyNodeIdFeedback}
-                  ✓ {t("common.copied")}
+                  <Check size={15} aria-hidden="true" /> {t("common.copied")}
                 {:else}
-                  📋 {t("settings.copyNodeId")}
+                  <Clipboard size={15} aria-hidden="true" /> {t("settings.copyNodeId")}
                 {/if}
               </button>
             </div>
@@ -893,7 +911,7 @@
         </div>
       {:else if activeTab === "audio"}
         <div class="settings-group">
-          <h4>{t("settings.audioTitle")}</h4>
+          <h4>{t("settings.audioDevices")}</h4>
 
           <div class="setting-item">
             <label for="setting-input-dev">{t("settings.inputDevice")}</label>
@@ -927,54 +945,43 @@
         </div>
 
         <div class="settings-group">
-          <h4>{t("settings.audioTitle")}</h4>
-
-          <div class="setting-item">
-            <div class="setting-label-row">
-              <label for="setting-mic-gain">{t("settings.micGain", { val: Math.round(micGain * 100) })}</label>
-              <span class="value-badge">{Math.round(micGain * 100)}%</span>
-            </div>
-            <input
-              id="setting-mic-gain"
-              type="range"
-              min="0"
-              max="2"
-              step="0.05"
-              value={micGain}
-              oninput={(e) => handleMicGainChange(parseFloat((e.target as HTMLInputElement).value))}
-            />
-          </div>
-
-          <div class="setting-item">
-            <div class="setting-label-row">
-              <label for="setting-master-vol">{t("settings.masterVolume", { val: Math.round(masterVolume * 100) })}</label>
-              <span class="value-badge">{Math.round(masterVolume * 100)}%</span>
-            </div>
-            <input
-              id="setting-master-vol"
-              type="range"
-              min="0"
-              max="2"
-              step="0.05"
-              value={masterVolume}
-              oninput={(e) => handleMasterVolumeChange(parseFloat((e.target as HTMLInputElement).value))}
-            />
-          </div>
+          <h4>{t("settings.audioLevels")}</h4>
+          <RangeSlider
+            label={t("settings.micGain")}
+            min={0} max={2} step={0.05}
+            value={micGain}
+            valueText={`${Math.round(micGain * 100)}%`}
+            reference={referenceLevel}
+            onValueChange={handleMicGainChange}
+          />
+          <RangeSlider
+            label={t("settings.masterVolume")}
+            min={0} max={2} step={0.05}
+            value={masterVolume}
+            valueText={`${Math.round(masterVolume * 100)}%`}
+            reference={referenceLevel}
+            onValueChange={handleMasterVolumeChange}
+          />
         </div>
 
-        <div class="settings-group">
-          <h4>{t("settings.rnnoiseTitle")}</h4>
+        {#if desktopShortcuts}
+          <AudioShortcuts bind:activationMode />
+        {/if}
 
+        <div class="settings-group">
           <div class="toggle-setting-row">
             <div>
-              <div class="toggle-title">{t("settings.rnnoiseTitle")}</div>
-              <div class="toggle-desc">{t("settings.rnnoiseDesc")}</div>
+              <h4 id={`${settingsId}-rnnoise`}>{t("settings.rnnoiseTitle")}</h4>
+              <div class="toggle-desc" id={`${settingsId}-rnnoise-desc`}>{t("settings.rnnoiseDesc")}</div>
             </div>
             <button
               class="switch-btn"
               class:checked={rnnoiseEnabled}
               onclick={handleToggleRnnoise}
-              aria-label={t("settings.rnnoiseTitle")}
+              role="switch"
+              aria-checked={rnnoiseEnabled}
+              aria-labelledby={`${settingsId}-rnnoise`}
+              aria-describedby={`${settingsId}-rnnoise-desc`}
             >
               <span class="switch-handle"></span>
             </button>
@@ -995,7 +1002,7 @@
               {#if isTestingMic}
                 <span class="pulse-dot"></span> {t("settings.stopTest")}
               {:else}
-                🎤 {t("settings.startTest")}
+                <Mic size={15} aria-hidden="true" /> {t("settings.startTest")}
               {/if}
             </button>
           </div>
@@ -1003,7 +1010,7 @@
           <div class="mic-meter-card">
             <div class="meter-labels-row">
               <span class="meter-label-title">INPUT LEVEL</span>
-              <span class="meter-level-val" class:speaking={localInputLevel.percent >= vadThreshold * 100}>
+              <span class="meter-level-val" class:speaking={activationMode === "voice_activation" && localInputLevel.percent >= vadThreshold * 100}>
                 {localInputLevel.db <= -59.0 ? "Quiet (-∞ dB)" : `${localInputLevel.db.toFixed(1)} dB (${Math.round(localInputLevel.percent)}%)`}
               </span>
             </div>
@@ -1013,7 +1020,7 @@
                 {#each Array(32) as _, idx}
                   {@const segPercent = (idx / 32) * 100}
                   {@const isActive = smoothedPercent >= segPercent}
-                  {@const isSpeechOpen = smoothedPercent >= (vadThreshold * 100)}
+                  {@const isSpeechOpen = activationMode === "push_to_talk" || smoothedPercent >= (vadThreshold * 100)}
                   <div
                     class="meter-segment"
                     class:active={isActive}
@@ -1025,38 +1032,35 @@
                 {/each}
               </div>
 
-              <!-- Draggable / Visual VAD threshold notch marker -->
+              {#if activationMode === "voice_activation"}
               <div
                 class="vad-marker-notch"
                 style="left: {vadThreshold * 100}%"
-                title="{t('settings.vadThreshold', { val: Math.round(vadThreshold * 100) })}"
+                title={`${t("settings.vadThreshold")} · ${Math.round(vadThreshold * 100)}%`}
               >
                 <div class="vad-notch-caret"></div>
                 <div class="vad-notch-line"></div>
               </div>
+              {/if}
             </div>
 
+            {#if activationMode === "voice_activation"}
             <div class="threshold-control-row">
-              <div class="threshold-label-wrap">
-                <label for="vad-threshold-slider">{t("settings.vadThreshold", { val: Math.round(vadThreshold * 100) })}</label>
-                <span class="threshold-val-badge" class:open={localInputLevel.percent >= vadThreshold * 100}>
-                  {Math.round(vadThreshold * 100)}% ({localInputLevel.percent >= vadThreshold * 100 ? "VOICE ACTIVE" : "GATE CLOSED"})
-                </span>
-              </div>
-              <input
-                id="vad-threshold-slider"
-                type="range"
-                min="0.05"
-                max="0.95"
-                step="0.01"
+              <RangeSlider
+                label={t("settings.vadThreshold")}
+                min={0.05} max={0.95} step={0.01}
                 value={vadThreshold}
-                oninput={(e) => handleVadThresholdChange(parseFloat((e.target as HTMLInputElement).value))}
-                class="vad-slider"
+                valueText={`${Math.round(vadThreshold * 100)}%`}
+                onValueChange={handleVadThresholdChange}
               />
+              <div class="threshold-val-badge" class:open={localInputLevel.percent >= vadThreshold * 100}>
+                {t(localInputLevel.percent >= vadThreshold * 100 ? "settings.voiceActive" : "settings.voiceInactive")}
+              </div>
               <div class="threshold-hint">
                 {t("settings.vadDesc")}
               </div>
             </div>
+            {/if}
           </div>
         </div>
 
@@ -1101,12 +1105,9 @@
           </div>
         </div>
 
-      {:else if activeTab === "theme"}
-        <ThemeStudio bind:currentTheme {onClose} />
       {:else if activeTab === "sync"}
         <!-- QR CODE HOST & CLIENT SYNC -->
         <div class="settings-group">
-          <h4>{t("settings.syncTitle")}</h4>
           <p class="section-desc">
             {t("settings.syncDesc")}
           </p>
@@ -1128,7 +1129,8 @@
                   onclick={handleStartQrHost}
                   disabled={qrHostLoading}
                 >
-                  {qrHostLoading ? t("common.loading") : "⚡ " + t("settings.generateQr")}
+                  {#if !qrHostLoading}<QrCode size={16} aria-hidden="true" />{/if}
+                  {qrHostLoading ? t("common.loading") : t("settings.generateQr")}
                 </button>
               {:else}
                 <div class="qr-presentation">
@@ -1143,21 +1145,22 @@
                     </div>
                   {:else}
                     <div class="qr-status-expired">
-                      ⚠️ Session Expired (120s limit). Click below to generate a new QR code.
+                      <TriangleAlert size={15} aria-hidden="true" /> Session Expired (120s limit). Click below to generate a new QR code.
                     </div>
                   {/if}
 
                   <div class="qr-ticket-actions">
                     <button class="btn-secondary qr-copy-btn" onclick={copyQrTicket}>
-                      {copyQrFeedback ? "✓ " + t("common.copied") : "📋 " + t("settings.copyTicketPayload")}
+                      {#if copyQrFeedback}<Check size={15} aria-hidden="true" />{:else}<Clipboard size={15} aria-hidden="true" />{/if}
+                      {copyQrFeedback ? t("common.copied") : t("settings.copyTicketPayload")}
                     </button>
                     {#if qrCountdown === 0}
                       <button class="btn-primary" onclick={handleStartQrHost} disabled={qrHostLoading}>
-                        🔄 {t("settings.generateQr")}
+                        <QrCode size={15} aria-hidden="true" /> {t("settings.generateQr")}
                       </button>
                     {:else}
                       <button class="btn-cancel-sync" onclick={handleStopQrHost}>
-                        ✕ {t("common.cancel")}
+                        <X size={15} aria-hidden="true" /> {t("common.cancel")}
                       </button>
                     {/if}
                   </div>
@@ -1166,12 +1169,12 @@
 
               {#if qrHostSuccess}
                 <div class="sync-success-box highlight">
-                  ✓ {t("settings.qrHostSuccessTitle")} (<strong>{qrHostSuccess.nickname}</strong>)
+                  <Check size={15} aria-hidden="true" /> {t("settings.qrHostSuccessTitle")} (<strong>{qrHostSuccess.nickname}</strong>)
                 </div>
               {/if}
               {#if qrHostError}
                 <div class="sync-error-box">
-                  ✕ {qrHostError}
+                  <TriangleAlert size={15} aria-hidden="true" /> {qrHostError}
                 </div>
               {/if}
             </div>
@@ -1199,7 +1202,7 @@
                   <div class="camera-preview-container">
                     <div class="camera-preview-header">
                       <span>Point camera at QR code</span>
-                      <button class="camera-close-sm" onclick={stopCamera}>&times;</button>
+                      <button class="camera-close-sm" onclick={stopCamera} aria-label={t("common.close")}><X size={15} aria-hidden="true" /></button>
                     </div>
                     <div class="camera-viewport">
                       <video
@@ -1226,7 +1229,7 @@
                       bind:value={qrImportInput}
                     />
                     <button class="btn-secondary" onclick={handlePasteTicket} title={t("settings.pasteTicket")}>
-                      📋 {t("chat.paste")}
+                    <Clipboard size={15} aria-hidden="true" /> {t("chat.paste")}
                     </button>
                   </div>
                   <button
@@ -1240,12 +1243,12 @@
 
                 {#if qrImportResult}
                   <div class="sync-success-box highlight">
-                    ✓ {t("settings.syncSuccess", { contacts: qrImportResult.contacts_imported, messages: qrImportResult.messages_imported })}
+                    <Check size={15} aria-hidden="true" /> {t("settings.syncSuccess", { contacts: qrImportResult.contacts_imported, messages: qrImportResult.messages_imported })}
                   </div>
                 {/if}
                 {#if qrImportError}
                   <div class="sync-error-box">
-                    ✕ {qrImportError}
+                    <TriangleAlert size={15} aria-hidden="true" /> {qrImportError}
                   </div>
                 {/if}
               </div>
@@ -1255,7 +1258,6 @@
 
       {:else if activeTab === "language"}
         <div class="settings-group">
-          <h4>{t("settings.languageTitle")}</h4>
           <p class="section-desc">
             {t("settings.languageDesc")}
           </p>
@@ -1275,7 +1277,7 @@
                   <span class="lang-english-name">{loc.englishName}</span>
                 </div>
                 {#if isActive}
-                  <span class="lang-active-check">✓</span>
+                  <span class="lang-active-check"><Check size={15} aria-hidden="true" /></span>
                 {/if}
               </button>
             {/each}
@@ -1290,8 +1292,17 @@
         </div>
 
       {:else if activeTab === "guide"}
-        <UserManual onNavigateTab={(tab) => activeTab = tab} />
+        <UserManual onNavigateTab={(tab) => {
+          activeTab = tab;
+          document.getElementById(`${settingsId}-tab-${tab}`)?.focus();
+        }} />
       {/if}
+      {#if activeTab === "theme" || themeVisited}
+        <div hidden={activeTab !== "theme"}>
+          <ThemeStudio bind:currentTheme />
+        </div>
+      {/if}
+        </div>
       </div>
     </main>
   </div>
@@ -1610,22 +1621,42 @@
   }
 
   .nav-tabs-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
     padding: 12px;
-    overflow-y: auto;
+    overflow: auto;
     flex: 1;
   }
 
+  .nav-tab-rail {
+    --tab-height: 40px;
+    --tab-gap: 4px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--tab-gap);
+  }
+
+  .nav-tab-indicator {
+    position: absolute;
+    inset-inline: 0;
+    top: 0;
+    height: var(--tab-height);
+    transform: translateY(calc(var(--active-index) * (var(--tab-height) + var(--tab-gap))));
+    border-radius: var(--border-radius);
+    border-inline-start: 3px solid var(--accent-primary);
+    background: color-mix(in srgb, var(--accent-primary) 16%, var(--bg-secondary));
+    transition: transform 165ms ease-out;
+    pointer-events: none;
+  }
+
   .nav-tab-btn {
+    position: relative;
     text-align: left;
     display: flex;
     align-items: center;
     gap: 10px;
     width: 100%;
-    white-space: nowrap;
-    padding: 10px 14px;
+    min-height: var(--tab-height);
+    padding: 0 14px;
     font-size: 0.9rem;
     font-weight: 500;
     border-radius: var(--border-radius);
@@ -1633,19 +1664,37 @@
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
-    transition: all 0.15s ease;
     box-sizing: border-box;
   }
 
-  .nav-tab-btn:hover {
+  .nav-tab-btn > span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .nav-tab-btn :global(svg) {
+    flex-shrink: 0;
+  }
+
+  .nav-tab-btn:hover:not(.active) {
     color: var(--text-primary);
     background: var(--bg-tertiary);
   }
 
   .nav-tab-btn.active {
-    color: #ffffff;
-    background: var(--accent-primary);
+    color: var(--text-primary);
     font-weight: 600;
+  }
+
+  .nav-tab-btn.active :global(svg) {
+    color: var(--accent-primary);
+  }
+
+  .nav-tab-btn:focus-visible,
+  .dialog-close-btn:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: -2px;
   }
 
   .settings-main {
@@ -1702,11 +1751,28 @@
 
   .settings-content-body {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding: 24px 32px;
+    scrollbar-gutter: stable;
+  }
+
+  .settings-tab-panel {
     display: flex;
     flex-direction: column;
     gap: 20px;
+  }
+
+  .btn-secondary-action,
+  .btn-danger-action,
+  .btn-save-nickname,
+  .btn-copy-id,
+  .qr-copy-btn,
+  .btn-cancel-sync {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
   }
 
   @media (max-width: 768px) {
@@ -1738,11 +1804,21 @@
     }
 
     .nav-tabs-list {
-      flex-direction: row;
-      overflow-x: auto;
       padding: 4px 10px 8px;
+    }
+
+    .nav-tab-rail {
+      flex-direction: row;
+      width: max-content;
       gap: 6px;
-      -webkit-overflow-scrolling: touch;
+    }
+
+    .nav-tab-indicator {
+      display: none;
+    }
+
+    .nav-tab-btn.active {
+      background: color-mix(in srgb, var(--accent-primary) 16%, var(--bg-secondary));
     }
 
     .nav-tab-btn {
@@ -1770,7 +1846,16 @@
 
     .settings-content-body {
       padding: 16px;
+    }
+
+    .settings-tab-panel {
       gap: 16px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .nav-tab-indicator {
+      transition: none;
     }
   }
 
@@ -1801,18 +1886,6 @@
     color: var(--text-muted);
   }
 
-  .setting-label-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-
-  .value-badge {
-    font-size: 0.78rem;
-    color: var(--text-primary);
-    font-family: monospace;
-  }
-
   .settings-select {
     width: 100%;
     box-sizing: border-box;
@@ -1828,10 +1901,6 @@
   .settings-select:focus {
     outline: none;
     border-color: var(--accent-primary);
-  }
-
-  .setting-item input[type="range"] {
-    accent-color: var(--accent-primary);
   }
 
   .toggle-setting-row {
@@ -2146,15 +2215,8 @@
     margin-top: 4px;
   }
 
-  .threshold-label-wrap {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 0.8rem;
-    color: var(--text-muted);
-  }
-
   .threshold-val-badge {
+    align-self: flex-start;
     font-size: 0.74rem;
     font-weight: 700;
     font-family: monospace;
@@ -2168,12 +2230,6 @@
     background: rgba(35, 165, 90, 0.2);
     color: #23a55a;
     border: 1px solid rgba(35, 165, 90, 0.4);
-  }
-
-  .vad-slider {
-    width: 100%;
-    accent-color: var(--accent-primary);
-    cursor: pointer;
   }
 
   .threshold-hint {

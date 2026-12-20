@@ -30,7 +30,7 @@ VoxP2P ships a Svelte 5 and TypeScript interface in Tauri 2 on Windows, Linux, m
 
 ## Android build and runtime
 
-The minimum is **Android 10 / API 29**. The [Android workflow](.github/workflows/android.yml) uses JDK 17, Android SDK Platform 37.0, Build Tools 36.0.0, NDK 29.0.14206865, and the ARM64, ARMv7, and x86_64 Rust targets. The native project in `src-tauri/gen/android` contains the keystore and call service code.
+The minimum is **Android 10 / API 29**. APK builds in GitHub Actions are paused. The [archived workflow](.github/disabled-workflows/android.yml) uses JDK 17, Android SDK Platform 37.0, Build Tools 36.0.0, NDK 29.0.14206865, and the ARM64, ARMv7, and x86_64 Rust targets. The native project in `src-tauri/gen/android` contains the keystore and call service code.
 
 Set `ANDROID_HOME` to your SDK directory and `NDK_HOME` to the installed NDK. Example for Windows PowerShell:
 

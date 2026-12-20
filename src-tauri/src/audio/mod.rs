@@ -2,6 +2,7 @@ pub mod capture;
 pub mod codec;
 pub mod mixer;
 pub mod playback;
+mod activation;
 mod resample;
 mod stream;
 
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use capture::*;
+pub(crate) use activation::ActivationMode;
 pub use codec::*;
 pub use mixer::*;
 pub use playback::*;
@@ -393,6 +395,18 @@ impl AudioManager {
             cap.is_muted()
         } else {
             false
+        }
+    }
+
+    pub(crate) fn set_activation_mode(&self, mode: ActivationMode) {
+        if let Ok(capture) = self.capture.lock() {
+            capture.set_activation_mode(mode);
+        }
+    }
+
+    pub(crate) fn set_push_to_talk_held(&self, held: bool) {
+        if let Ok(capture) = self.capture.lock() {
+            capture.set_push_to_talk_held(held);
         }
     }
 

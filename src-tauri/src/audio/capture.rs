@@ -6,6 +6,7 @@ use nnnoiseless::DenoiseState;
 use serde::{Deserialize, Serialize};
 use ringbuf::{HeapRb, traits::*};
 
+use super::activation::{ActivationMode, TransmissionGate, TransmissionStamp};
 use super::codec::{AudioEncoder, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
 use super::mixer::compute_rms_level;
 use super::resample::MonoResampler;
@@ -14,8 +15,21 @@ use super::stream::{Direction, StreamWorker, device_changed, needs_restart, sele
 pub const RNNOISE_CHUNK_SAMPLES: usize = 480; // 10ms at 48kHz
 pub const VAD_HANGOVER_FRAMES: u32 = 10; // 200ms hangover after speech stops
 
-pub type AudioPacketSender = Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>;
+pub type AudioPacketSender = Arc<dyn Fn(u64, Vec<u8>, TransmitPermit) + Send + Sync>;
 pub type AudioLoopbackSender = Arc<dyn Fn(&[f32]) + Send + Sync>;
+
+/// Rechecked after the encoder and network queues to discard audio from a released key.
+pub struct TransmitPermit {
+    gate: Arc<TransmissionGate>,
+    stamp: TransmissionStamp,
+    is_muted: Arc<AtomicBool>,
+}
+
+impl TransmitPermit {
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.is_muted.load(Ordering::Acquire) && self.gate.permits(self.stamp)
+    }
+}
 
 /// Scale factor between our [-1, 1] float PCM and the i16 range that RNNoise (`nnnoiseless`) expects.
 const RNNOISE_PCM_SCALE: f32 = 32768.0;
@@ -137,6 +151,7 @@ pub struct AudioCapturePipeline {
     pub config: Arc<RwLock<AudioCaptureConfig>>,
     is_running: Arc<AtomicBool>,
     is_muted: Arc<AtomicBool>,
+    gate: Arc<TransmissionGate>,
     mic_level: Arc<AtomicU32>,
     mic_test_level: Arc<AtomicU32>,
     is_mic_test: Arc<AtomicBool>,
@@ -169,6 +184,7 @@ impl AudioCapturePipeline {
             config: Arc::new(RwLock::new(config)),
             is_running: Arc::new(AtomicBool::new(false)),
             is_muted: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(TransmissionGate::default()),
             mic_level: Arc::new(AtomicU32::new(f32_to_atomic(0.0))),
             mic_test_level: Arc::new(AtomicU32::new(f32_to_atomic(0.0))),
             is_mic_test: Arc::new(AtomicBool::new(false)),
@@ -220,12 +236,22 @@ impl AudioCapturePipeline {
     pub fn set_muted(&self, muted: bool) {
         self.is_muted.store(muted, Ordering::Release);
         if muted {
+            self.gate.set_held(false);
             self.mic_level.store(f32_to_atomic(0.0), Ordering::Release);
         }
     }
 
     pub fn is_muted(&self) -> bool {
         self.is_muted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_activation_mode(&self, mode: ActivationMode) {
+        self.gate.set_mode(mode);
+        self.hangover_frames.store(0, Ordering::Release);
+    }
+
+    pub(super) fn set_push_to_talk_held(&self, held: bool) {
+        self.gate.set_held(held && !self.is_muted());
     }
 
     pub fn set_gain(&self, gain: f32) {
@@ -261,7 +287,7 @@ impl AudioCapturePipeline {
         &self,
         raw_pcm: &[f32; OPUS_FRAME_SAMPLES],
     ) -> Result<Option<(u64, Vec<u8>)>, String> {
-        self.clone_dsp_handles().process_frame(raw_pcm, false)
+        self.clone_dsp_handles().process_frame(raw_pcm, self.gate.stamp(), false)
     }
 
     /// Starts microphone capture from the chosen device (or system default).
@@ -300,15 +326,18 @@ impl AudioCapturePipeline {
             return Err("Input device reports zero channels".to_string());
         }
         let mut resampler = MonoResampler::new(config.sample_rate, OPUS_SAMPLE_RATE)?;
-        let dsp = self.clone_dsp_handles();
+        let mut dsp = self.clone_dsp_handles();
+        let gate = self.gate.clone();
+        let mut callback_stamp = gate.stamp();
         let mut input_cursor = 0;
         let mut frame_cursor = 0;
         let mut opus_frame = [0.0; OPUS_FRAME_SAMPLES];
-        let (mut producer, mut consumer) = HeapRb::new(4).split();
+        let (mut producer, mut consumer) =
+            HeapRb::<([f32; OPUS_FRAME_SAMPLES], TransmissionStamp)>::new(4).split();
         let worker = StreamWorker::spawn("voxp2p-encoder", move |stop| {
             while !stop.load(Ordering::Acquire) {
-                if let Some(frame) = consumer.try_pop() {
-                    let _ = dsp.process_frame(&frame, true);
+                if let Some((frame, stamp)) = consumer.try_pop() {
+                    let _ = dsp.process_frame(&frame, stamp, true);
                 } else {
                     std::thread::park();
                 }
@@ -323,6 +352,17 @@ impl AudioCapturePipeline {
                 use cpal::Sample;
                 if !callback_running.load(Ordering::Acquire) {
                     return;
+                }
+                let stamp = gate.stamp();
+                if stamp != callback_stamp {
+                    callback_stamp = stamp;
+                    input_cursor = 0;
+                    frame_cursor = 0;
+                    resampler.reset();
+                    // This device buffer may include samples recorded before the key press.
+                    if stamp.mode() == ActivationMode::PushToTalk && stamp.permits_audio() {
+                        return;
+                    }
                 }
                 for frame in data.chunks_exact(channels) {
                     let sum: f32 = frame.iter().map(|sample| f32::from_sample(*sample)).sum();
@@ -340,7 +380,7 @@ impl AudioCapturePipeline {
                         opus_frame[frame_cursor] = sample;
                         frame_cursor += 1;
                         if frame_cursor == opus_frame.len() {
-                            if producer.try_push(opus_frame).is_ok() {
+                            if producer.try_push((opus_frame, stamp)).is_ok() {
                                 wake.unpark();
                             }
                             frame_cursor = 0;
@@ -381,6 +421,8 @@ impl AudioCapturePipeline {
         DspHandles {
             config: self.config.clone(),
             is_muted: self.is_muted.clone(),
+            gate: self.gate.clone(),
+            last_stamp: None,
             mic_level: self.mic_level.clone(),
             mic_test_level: self.mic_test_level.clone(),
             is_mic_test: self.is_mic_test.clone(),
@@ -398,6 +440,8 @@ impl AudioCapturePipeline {
 struct DspHandles {
     config: Arc<RwLock<AudioCaptureConfig>>,
     is_muted: Arc<AtomicBool>,
+    gate: Arc<TransmissionGate>,
+    last_stamp: Option<TransmissionStamp>,
     mic_level: Arc<AtomicU32>,
     mic_test_level: Arc<AtomicU32>,
     is_mic_test: Arc<AtomicBool>,
@@ -411,13 +455,16 @@ struct DspHandles {
 
 impl DspHandles {
     fn process_frame(
-        &self, raw_pcm: &[f32; OPUS_FRAME_SAMPLES], require_sender: bool,
+        &mut self, raw_pcm: &[f32; OPUS_FRAME_SAMPLES], stamp: TransmissionStamp, require_sender: bool,
     ) -> Result<Option<(u64, Vec<u8>)>, String> {
         let (gain, vad_threshold, enable_ns) = {
             let conf = self.config.read().unwrap();
             (conf.input_gain, conf.voice_activation_threshold, conf.enable_noise_suppression)
         };
         let is_muted = self.is_muted.load(Ordering::Acquire);
+        let push_to_talk = stamp.mode() == ActivationMode::PushToTalk;
+        let first_held_frame = push_to_talk && self.gate.permits(stamp) && self.last_stamp != Some(stamp);
+        self.last_stamp = Some(stamp);
 
         let mut gained_pcm = [0.0f32; OPUS_FRAME_SAMPLES];
         for (i, sample) in raw_pcm.iter().enumerate() {
@@ -429,6 +476,9 @@ impl DspHandles {
                 Ok(d) => d,
                 Err(_) => return Ok(None),
             };
+            if first_held_frame {
+                *denoiser = DenoiseState::new();
+            }
             denoise_frame(&mut denoiser, &gained_pcm)
         } else {
             (gained_pcm, 1.0)
@@ -451,9 +501,10 @@ impl DspHandles {
 
         self.mic_level.store(f32_to_atomic(rms), Ordering::Release);
 
-        let speech_active = is_speech(vad_prob, rms, vad_threshold, enable_ns);
-
-        let should_transmit = if speech_active {
+        let should_transmit = if push_to_talk {
+            self.hangover_frames.store(0, Ordering::Release);
+            self.gate.permits(stamp)
+        } else if is_speech(vad_prob, rms, vad_threshold, enable_ns) {
             self.hangover_frames
                 .store(VAD_HANGOVER_FRAMES, Ordering::Release);
             true
@@ -468,7 +519,12 @@ impl DspHandles {
         };
 
         let sender = self.packet_sender.read().ok().and_then(|sender| sender.clone());
-        if !should_transmit || (require_sender && sender.is_none()) {
+        let permit = TransmitPermit {
+            gate: self.gate.clone(),
+            stamp,
+            is_muted: self.is_muted.clone(),
+        };
+        if !should_transmit || !permit.is_valid() || (require_sender && sender.is_none()) {
             return Ok(None);
         }
 
@@ -480,15 +536,21 @@ impl DspHandles {
             Some(enc) => enc,
             None => return Ok(None),
         };
+        if first_held_frame {
+            encoder.reset()?;
+        }
         let opus_data = encoder.encode(&denoised_frame)?;
+        if !permit.is_valid() {
+            return Ok(None);
+        }
         let seq = self.packet_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
         if let Some(sender) = sender {
             if require_sender {
-                sender(seq, opus_data);
+                sender(seq, opus_data, permit);
                 return Ok(None);
             }
-            sender(seq, opus_data.clone());
+            sender(seq, opus_data.clone(), permit);
         }
 
         Ok(Some((seq, opus_data)))
@@ -575,5 +637,29 @@ mod tests {
         pipeline.set_mic_test(true);
         let _ = pipeline.process_frame_dsp(&tone);
         assert!(loopback_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn push_to_talk_bypasses_vad_only_while_held_and_respects_mute() {
+        let pipeline = AudioCapturePipeline::new(AudioCaptureConfig {
+            enable_noise_suppression: false,
+            ..Default::default()
+        });
+        pipeline.set_activation_mode(ActivationMode::PushToTalk);
+        let silence = [0.0; OPUS_FRAME_SAMPLES];
+        let idle = pipeline.gate.stamp();
+        let mut dsp = pipeline.clone_dsp_handles();
+        assert!(dsp.process_frame(&silence, idle, false).unwrap().is_none());
+        pipeline.set_push_to_talk_held(true);
+        let held = pipeline.gate.stamp();
+        assert!(dsp.process_frame(&silence, idle, false).unwrap().is_none());
+        assert!(dsp.process_frame(&silence, held, false).unwrap().is_some());
+        pipeline.set_muted(true);
+        assert!(dsp.process_frame(&silence, held, false).unwrap().is_none());
+        pipeline.set_muted(false);
+        pipeline.set_push_to_talk_held(false);
+        assert!(dsp.process_frame(&silence, held, false).unwrap().is_none());
+        pipeline.set_activation_mode(ActivationMode::VoiceActivation);
+        assert!(dsp.process_frame(&silence, pipeline.gate.stamp(), false).unwrap().is_none());
     }
 }

@@ -2,6 +2,8 @@ export const EVENTS = {
   audioLevels: "audio://levels",
   localInputLevel: "audio://local-input-level",
   muteToggled: "audio://mute-toggled",
+  deafenToggled: "audio://deafen-toggled",
+  audioShortcutCaptured: "audio://shortcut-captured",
   chatMessage: "voxp2p://chat-message",
   chatMessageDelivered: "chat://message-delivered",
   chatMessageEdited: "chat://message-edited",

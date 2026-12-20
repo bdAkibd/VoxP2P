@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { RotateCcw, TriangleAlert, X } from "@lucide/svelte";
+  import RangeSlider from "./RangeSlider.svelte";
   import { t } from "../i18n";
 
   let {
@@ -179,9 +181,8 @@
     isDragging = false;
   }
 
-  function handleZoomInput(e: Event) {
-    const val = parseFloat((e.target as HTMLInputElement).value);
-    zoom = val;
+  function handleZoomInput(value: number) {
+    zoom = value;
     clampPan();
     draw();
   }
@@ -249,12 +250,12 @@
   <div class="cropper-card">
     <div class="cropper-header">
       <h3 id="cropper-title">{t("notifications.cropperTitle")}</h3>
-      <button class="close-btn" onclick={onCancel} aria-label={t("common.close")}>✕</button>
+      <button class="close-btn" onclick={onCancel} aria-label={t("common.close")}><X size={18} aria-hidden="true" /></button>
     </div>
 
     {#if errorMessage}
       <div class="cropper-error">
-        ⚠️ {errorMessage}
+        <TriangleAlert size={16} aria-hidden="true" /> {errorMessage}
       </div>
     {/if}
 
@@ -277,20 +278,17 @@
 
     <!-- Zoom Control Slider -->
     <div class="zoom-controls">
-      <span class="zoom-icon">🔍</span>
-      <input
-        type="range"
-        min="1.0"
-        max="4.0"
-        step="0.01"
-        value={zoom}
-        oninput={handleZoomInput}
-        class="zoom-slider"
-        aria-label={t("notifications.cropperZoom")}
-      />
-      <span class="zoom-val">{zoom.toFixed(2)}x</span>
-      <button class="reset-btn" onclick={handleReset} title={t("notifications.cropperReset")}>
-        ↺
+      <div class="zoom-slider">
+        <RangeSlider
+          label={t("notifications.cropperZoom")}
+          min={1} max={4} step={0.01}
+          value={zoom}
+          valueText={`${zoom.toFixed(2)}×`}
+          onValueChange={handleZoomInput}
+        />
+      </div>
+      <button class="reset-btn" onclick={handleReset} title={t("notifications.cropperReset")} aria-label={t("notifications.cropperReset")}>
+        <RotateCcw size={15} aria-hidden="true" />
       </button>
     </div>
 
@@ -425,24 +423,9 @@
     padding: 8px 20px 12px;
   }
 
-  .zoom-icon {
-    font-size: 1rem;
-    user-select: none;
-  }
-
   .zoom-slider {
     flex: 1;
-    accent-color: var(--accent-primary, #6366f1);
-    height: 6px;
-    cursor: pointer;
-  }
-
-  .zoom-val {
-    font-size: 0.85rem;
-    font-family: monospace;
-    color: var(--text-primary, #ffffff);
-    min-width: 44px;
-    text-align: right;
+    min-width: 0;
   }
 
   .reset-btn {

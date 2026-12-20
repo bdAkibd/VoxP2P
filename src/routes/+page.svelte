@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
+  import { Phone, PhoneOff, Volume2, X } from "@lucide/svelte";
   import type { UserProfile, Contact, RoomState, Message, DirectCallRingPayload, NodeNetworkStatus } from "$lib/types";
   import { initTheme, type ThemeConfig } from "$lib/theme";
   import { api } from "$lib/api";
@@ -155,6 +156,7 @@
     let unlistenChatEdited: (() => void) | undefined;
     let unlistenChatDeleted: (() => void) | undefined;
     let unlistenMuteToggled: (() => void) | undefined;
+    let unlistenDeafenToggled: (() => void) | undefined;
     let unlistenRoomLeft: (() => void) | undefined;
     let unlistenNodeStatus: (() => void) | undefined;
 
@@ -230,6 +232,10 @@
       isMuted = muted;
     }).then((u) => (unlistenMuteToggled = u));
 
+    api.onDeafenToggled((deafened) => {
+      isDeafened = deafened;
+    }).then((u) => (unlistenDeafenToggled = u));
+
     api.onRoomLeft(() => {
       outgoingCall = null;
       roomState = null;
@@ -255,6 +261,7 @@
       unlistenChatEdited?.();
       unlistenChatDeleted?.();
       unlistenMuteToggled?.();
+      unlistenDeafenToggled?.();
       unlistenRoomLeft?.();
     };
   });
@@ -563,7 +570,8 @@
           >
             <span class="live-dot pulse"></span>
             <span class="banner-title">
-              🔊 {roomState.room_id.startsWith("call_") ? t("call.directCallTitle") : t("call.inRoom")}: <strong>{roomState.room_name || roomState.room_id}</strong>
+              <Volume2 size={16} aria-hidden="true" />
+              {roomState.room_id.startsWith("call_") ? t("call.directCallTitle") : t("call.inRoom")}: <strong>{roomState.room_name || roomState.room_id}</strong>
             </span>
             <span class="banner-peer-count">
               ({t("call.activePeers", { count: roomState.peers.length, peerText: roomState.peers.length === 1 ? t("call.peerSingular") : t("call.peerPlural") })})
@@ -577,6 +585,7 @@
               {t("call.returnToCall")}
             </button>
             <button class="banner-btn leave-btn" onclick={handleLeaveRoom}>
+              <PhoneOff size={15} aria-hidden="true" />
               {t("call.leaveCall")}
             </button>
           </div>
@@ -995,9 +1004,11 @@
         <span class="call-badge">{t("notifications.directCallBadge")}</span>
         <div class="incoming-call-actions">
           <button class="call-action-btn decline-btn" onclick={handleDeclineCall}>
+            <PhoneOff size={18} aria-hidden="true" />
             {t("notifications.decline")}
           </button>
           <button class="call-action-btn accept-btn" onclick={handleAcceptCall}>
+            <Phone size={18} aria-hidden="true" />
             {t("notifications.accept")}
           </button>
         </div>
@@ -1014,12 +1025,44 @@
       {/if}
     </div>
     {#if actionError}
-      <button onclick={() => (actionError = null)} aria-label={t("common.dismiss")}>×</button>
+      <button onclick={() => (actionError = null)} aria-label={t("common.dismiss")}><X size={16} aria-hidden="true" /></button>
     {/if}
   </div>
 </main>
 
 <style>
+  @media (forced-colors: none) {
+    :global(html) {
+      scrollbar-color: var(--text-muted, #8b94a5) var(--bg-secondary, #161920);
+    }
+
+    :global(*) {
+      scrollbar-width: thin;
+    }
+
+    @supports not (scrollbar-color: auto) {
+      :global(*::-webkit-scrollbar) {
+        width: 12px;
+        height: 12px;
+      }
+
+      :global(*::-webkit-scrollbar-track),
+      :global(*::-webkit-scrollbar-corner) {
+        background: var(--bg-secondary, #161920);
+      }
+
+      :global(*::-webkit-scrollbar-thumb) {
+        border: 3px solid var(--bg-secondary, #161920);
+        border-radius: 999px;
+        background: var(--text-muted, #8b94a5);
+      }
+
+      :global(*::-webkit-scrollbar-thumb:hover) {
+        background: var(--text-primary, #f1f3f7);
+      }
+    }
+  }
+
   .action-toast {
     position: fixed;
     z-index: 10001;
@@ -1183,6 +1226,11 @@
     color: var(--text-primary);
   }
 
+  .banner-title :global(svg) {
+    margin-inline-end: 4px;
+    vertical-align: text-bottom;
+  }
+
   .banner-title strong {
     color: var(--accent-hover);
   }
@@ -1199,6 +1247,10 @@
   }
 
   .banner-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     border-radius: var(--border-radius);
     padding: 5px 12px;
     font-size: 0.78rem;
@@ -1778,6 +1830,10 @@
   }
 
   .call-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
     flex: 1;
     min-height: 48px;
     min-width: 48px;
@@ -1875,7 +1931,6 @@
   .drawer-brand-logo {
     width: 28px;
     height: 28px;
-    border-radius: var(--border-radius);
     object-fit: cover;
   }
 

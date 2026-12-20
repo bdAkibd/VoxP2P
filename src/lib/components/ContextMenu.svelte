@@ -95,7 +95,7 @@
           role="menuitem"
         >
           {#if item.icon}
-            <span class="item-icon">{item.icon}</span>
+            <span class="item-icon"><item.icon size={16} aria-hidden="true" /></span>
           {/if}
           <span class="item-label">{item.label}</span>
         </button>

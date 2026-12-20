@@ -1,3 +1,5 @@
+import type { LucideIcon } from "@lucide/svelte";
+
 export interface UserProfile {
   node_id: string;
   nickname: string;
@@ -45,7 +47,7 @@ export interface Message {
 
 export interface ContextMenuItem {
   label: string;
-  icon?: string;
+  icon?: LucideIcon;
   action: () => void;
   danger?: boolean;
   disabled?: boolean;
@@ -75,6 +77,14 @@ export interface AudioDevicesResponse {
   input_devices: AudioDeviceInfo[];
   output_devices: AudioDeviceInfo[];
 }
+
+export type AudioShortcutAction = "microphone" | "headphones" | "push_to_talk";
+export type AudioActivationMode = "voice_activation" | "push_to_talk";
+
+export type AudioShortcutStatus = { available: boolean; mode: AudioActivationMode } & Record<AudioShortcutAction, {
+  accelerator: string | null;
+  active: boolean;
+}>;
 
 export interface TransferProgressPayload {
   hash: string;

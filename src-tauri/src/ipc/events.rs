@@ -16,6 +16,7 @@ pub const EVENT_SYNC_HOST_COMPLETED: &str = "sync://host-completed";
 pub const EVENT_SYNC_IMPORT_COMPLETED: &str = "sync://import-completed";
 pub const EVENT_NODE_STATUS_CHANGED: &str = "node://status-changed";
 pub const EVENT_MUTE_TOGGLED: &str = "audio://mute-toggled";
+pub const EVENT_DEAFEN_TOGGLED: &str = "audio://deafen-toggled";
 pub const EVENT_ROOM_LEFT: &str = "room://left";
 pub const EVENT_PROFILE_UPDATED: &str = "profile://updated";
 pub const EVENT_CONTACTS_UPDATED: &str = "contacts://updated";

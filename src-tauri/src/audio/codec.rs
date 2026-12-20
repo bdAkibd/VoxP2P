@@ -39,6 +39,10 @@ pub struct AudioEncoder {
 }
 
 impl AudioEncoder {
+    pub(super) fn reset(&mut self) -> Result<(), String> {
+        self.encoder.reset_state().map_err(|error| error.to_string())
+    }
+
     /// Creates a new Opus encoder with VoIP application mode and 32kbps bitrate.
     pub fn new() -> Result<Self, String> {
         Self::with_config(AudioCodecConfig::default())
